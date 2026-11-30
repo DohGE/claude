@@ -79,7 +79,7 @@ everything that changed since validation proved the feature.
 - A part: the step that was red, on that part alone, after your fix is staged and folded
   (`split-fixups.cjs` as above, with or without `--take`) — background, it can take minutes:
   `node "{{SKILL_DIR}}/scripts/verify-parts.cjs" --root="{{ROOT}}" --project="{{PROJECT}}" --base={{BASE}} --branch=<branch> --parts=<N> --task-dir="{{SESSION}}" --part=<n> --only=<step>`
-  → `PART <n> GREEN` / `PART <n> RED <step>=<errorsPath>` / `PART <n> BLOCKED <reason>` (a part
+  → `PART <n> GREEN` / `PART <n> RED <step>=<errorsPath>` (a `lint=…/precommit.errors.log` is the project's lint-staged on that part's files: `--only=lint`) / `PART <n> BLOCKED <reason>` (a part
   whose tests ran no test is BLOCKED, never green). The orchestrator verifies every part, every
   step, again after you.
 - A command that can take more than three minutes runs in the background (Bash
@@ -88,13 +88,13 @@ everything that changed since validation proved the feature.
   `PART_READY` or `PART_PENDING` (again). Never `sleep`: past five idle minutes your prompt cache
   expires and the next call pays for this whole conversation again.
 
-Report as you go: `curl -s -X POST http://127.0.0.1:{{PORT}}/api/state -H "content-type: application/json" -d "{\"taskId\":\"{{TASK_ID}}\",\"step\":9,\"currentOperation\":\"<fixing the regression: what>\",\"logEntry\":\"<event>\"}"`
+Report as you go: `curl -s -X POST http://127.0.0.1:{{PORT}}/api/state -H "content-type: application/json" -d "{\"taskId\":\"{{TASK_ID}}\",\"step\":{{STEP}},\"currentOperation\":\"<fixing the regression: what>\",\"logEntry\":\"<event>\"}"`
 — from a POSIX shell (Bash tool), never inline through PowerShell.
 
 ## Final message
 
 `git -C "{{ROOT}}" add -A` first. Then write the object to
-`{{SESSION}}/results/step-9-regression-fix.json` in ONE write and end with the same object:
+`{{SESSION}}/results/step-{{STEP}}-regression-fix.json` in ONE write and end with the same object:
 
 - Everything that was red passes the way you proved it above:
   `{"type":"result","fixed":["<file: what, one line each>"],"summary":"<what was wrong and what you changed, 2-4 sentences in {{LANGUAGE}}>"}`

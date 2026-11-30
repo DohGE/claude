@@ -141,8 +141,10 @@ use AskUserQuestion. There are exactly these cases:
   still hold (I will say which)". Confirmed → `checklist.cjs confirm --file=… --all` (or
   `--ids=…` for the ones named). A line the user says still holds → `checklist.cjs reopen --ids=…`:
   it is a requirement again, and the cycle goes on for it.
-- `backend1`, … — the backend stopped answering mid-step (`e2e-preflight.cjs --url=…` says
-  `unreachable`): ask the user to bring it back, with "the backend answers now — check again".
+- `backend1`, … — the backend stopped answering mid-step (`e2e-preflight.cjs --task-dir="{{SESSION}}" --url=…` says
+  `unreachable`; `KNOWN_DOWN` is one the user already said to go on without: no question): ask the
+  user to bring it back, with "the backend answers now — check again" and "go on without it" →
+  `node "{{SKILL_DIR}}/scripts/environment.cjs" backend-down --task-dir="{{SESSION}}" --url=<url> "--why=<the user's words>"`.
   Never mock a whole API.
 - `chrome1`, … — the plan says `"extension":"on"` and the extension stopped driving Chrome: ask
   with "fixed — check again" and "continue without the extension (UX pass in Playwright, limited)".

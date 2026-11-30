@@ -474,7 +474,7 @@ step 9, or step 5 when the final review is off).
   agent only for a red one, with the path it names.
 - **A split task's commands** are `split.commands` of `task-info.cjs`, spelled out with T's own
   paths: `stageAll` before the review agent of step 6 or 9 is spawned, `fixups` as each of steps
-  6, 5 and 9 ends, `partGate` before a part is committed in step 4, `verifyParts` once the last
+  6, 5 and 9 ends, `checkParts` right after a `fixups` of step 6 or 5 that applied something, `partGate` before a part is committed in step 4, `verifyParts` once the last
   step's fix-ups are in. Run them as given. They used to live in step 4's file alone, and a
   session that resumed a run at step 9 never read it.
 
