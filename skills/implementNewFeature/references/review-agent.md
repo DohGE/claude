@@ -153,8 +153,9 @@ its fixes - in one run about 25 minutes and 20 million tokens - for a result it 
    Then `git -C "{{ROOT}}" add -A` again.
    **Parallel fixes.** When a run's findings span many files, you may hand groups of whole files
    to fix sub-agents (Agent tool, background; `subagent_type: "doh:pipeline-worker"` when your
-   Agent tool lists it — it carries only the file and shell tools a fix needs, a third of a
-   general-purpose agent's starting context — else `general-purpose`), never two agents on one file.
+   Agent tool lists it — only the file and shell tools a fix needs, ~9k tokens of context on
+   every call against a general-purpose agent's ~37k — else `general-purpose`), never two agents
+   on one file.
    Spawn each with `model` `{{FIXER_MODEL}}` — when that is empty, leave `model` out — with
    `effort` `{{FIXER_EFFORT_LEVEL}}` when that is not empty and your Agent tool has an `effort`
    parameter, and, when `{{FIXER_EFFORT}}` is not empty, that line first in its prompt. Hand a run's

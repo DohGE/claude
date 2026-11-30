@@ -206,6 +206,18 @@ evidence.
 
 Post progress after every run, fix and pass ("Progress reporting"). Batch what belongs together.
 
+**Fix workers.** Defects spread over many files may go to fix workers (Agent tool;
+`subagent_type: "doh:pipeline-worker"` when your Agent tool lists it, else `general-purpose`).
+The cycle stays strict:
+- A file belongs to exactly one worker. You edit no file a worker holds and revert none of its
+  hunks: a change you disagree with goes back to that worker by SendMessage.
+- Spawn a batch in ONE message, NOT in the background: the calls return when every worker has
+  replied. While workers run you only wait — no edit, no run.
+- Each prompt names its defects and files, `{{ROOT}}` as the only place it writes, the "Coding
+  rulebook" and step d of `{{SESSION}}/prompts/validation-verify.md` as its rules, no E2E run, no
+  `git commit`, and its reply: `{"files":["…"],"fixed":["…"],"left":["…"]}`.
+- Only after every worker replied: the specs the fixes touch, then the whole suite (step e).
+
 **Cycle 1**
 
 a. The picture the authors left, without running anything: tick the checklist from their reports
