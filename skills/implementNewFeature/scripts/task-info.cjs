@@ -18,11 +18,13 @@
 // Usage: node task-info.cjs --port=<n> --task=<id> [--step=<n>]
 //          [--render [--phase=<phase>] [--spec=<file>] [--language=<Language>]]
 // `--phase` picks the brief of a step that has more than one: step 5 is `prepare`, `author`
-// (with `--spec=<the plan's spec file>`) or `verify`; step 9 also has `regression-fix`.
+// (with `--spec=<the plan's spec file>`), `verify` or `regression-fix`; steps 6 and 9 have
+// `regression-fix` too (a red part after the fix-ups of step 6 or 5, a red regression of step 9).
 // `--language` may be left out once the run has one recorded (POST /api/state `language`).
 // Prints one JSON object. With --render: { out, model, effort, errors, warnings, skipped, split } -
 // `errors` not empty means do NOT spawn; `model` and `effort` "" mean leave that Agent parameter out.
 
+const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -44,9 +46,11 @@ const ROLE_STEP = { reviewWalker: '6', reviewFixer: '6', validationAuthor: '5', 
 const TEMPLATES = { 2: 'refinement', 3: 'mockup', 4: 'implementation', 6: 'review', 7: 'mockoon', 8: 'story', 9: 'review' };
 const OUT_NAMES = { 9: 'final-review' };
 // The briefs of a step that is more than one agent: { template, the role it is spawned on }.
+// `regression-fix` also repairs a part `checkParts` found red after the fix-ups of step 6 or 5.
 const PHASES = {
   5: { prepare: { template: 'validation-prepare' }, author: { template: 'validation-author', role: 'validationAuthor' },
-    verify: { template: 'validation-verify' } },
+    verify: { template: 'validation-verify' }, 'regression-fix': { template: 'regression-fix', role: 'finalFixer' } },
+  6: { 'regression-fix': { template: 'regression-fix', role: 'reviewFixer' } },
   9: { 'regression-fix': { template: 'regression-fix', role: 'finalFixer' } },
 };
 const REVIEWS = {
@@ -145,6 +149,9 @@ function splitOf(task, run, git = defaultGit) {
       fixups: `${script('split-fixups.cjs')} ${stack}`,
       // After the fix-ups of the task's last step: every part green on its own.
       verifyParts: `${script('verify-parts.cjs')} ${stack} --project="${run ? run.projectDir : ''}" --task-dir="${session}"`,
+      // After every fixups call that answered FIXUPS_APPLIED: each part that moved still compiles
+      // (typecheck, else build). Step 6's fix-ups broke two parts, found a day later (2026-11-27).
+      checkParts: `${script('verify-parts.cjs')} ${stack} --project="${run ? run.projectDir : ''}" --task-dir="${session}" --quick`,
       // Before a part is committed in step 4: the gate on what that part changed.
       partGate: `node "${path.join(SKILL_DIR, '..', 'fixPr', 'scripts', 'checks.cjs').replace(/\\/g, '/')}" --root="${root}" --out-dir="${path.join(session, 'checks')}" --changed-since=HEAD`,
     },
@@ -170,6 +177,14 @@ function info(task, stepId, { run = null, git } = {}) {
   return out;
 }
 
+function briefUses(template, name) {
+  try {
+    return fs.readFileSync(path.join(SKILL_DIR, 'references', `${template}-agent.md`), 'utf8').includes(`{{${name}}}`);
+  } catch {
+    return false;
+  }
+}
+
 // The brief of step `stepId`, every placeholder filled. `run` is { sessionDir, projectDir, language } of the run.
 function render(task, stepId, { run, port, language, phase = '', spec = '', renderer = renderFile, git }) {
   const agents = resolveAgents((task.step1 && task.step1.agents) || {});
@@ -187,6 +202,8 @@ function render(task, stepId, { run, port, language, phase = '', spec = '', rend
   // The branch the task was started from: what the gate scopes "what this task changed" by.
   if ([4, 5, 6, 9].includes(stepId)) values.BASE = task.base || '';
   if (phase === 'author') values.SPEC_FILE = spec;
+  // The step whose transcript and result file the fix agent writes to, where its brief names one.
+  if (phase === 'regression-fix' && briefUses(of.template, 'STEP')) values.STEP = String(stepId);
   const review = !phase && REVIEWS[stepId];
   if (review) {
     const { walker, fixer, ...fixed } = review;

@@ -43,14 +43,11 @@
    untracked files`). Say plainly that `--force` is NOT the way around it — it would delete the
    feature the run just built.
 7. Leave the server running — other tasks may still be on it. Do NOT kill the PID yourself. After
-   the summary, keep T's waiter listening, with `--minutes 240`, and serve what it brings — a
-   "Create pull request" or a "Generate Mockoon mocks" press arrives this way — but when it ends in
-   `WAIT_TIMEOUT`, end your turn WITHOUT starting another. Tell the user, in the summary, that a
-   button pressed after that waits in the server until they type anything in this terminal, or
-   until "Open session" in the stepper's sidebar opens a new one for T; then drain the queue with
-   `node "<SKILL_DIR>/scripts/wait-answer.cjs" --port PORT --task T --minutes 0` in the foreground,
-   act on each `ANSWER`, and go back to the event loop. The run ends when the user presses "Shut
-   down server", or the server dies. Point them at the button rather than letting them close the
+   the summary, T's waiter stays armed with no deadline —
+   `node "<SKILL_DIR>/scripts/wait-answer.cjs" --port PORT --task T --minutes 0`, `run_in_background`
+   — and you serve what it brings ("Create pull request", "Generate Mockoon mocks", a message),
+   arming it again after each, until `shutdown`, `SERVER_GONE` or `TASK_GONE`. The run ends when
+   the user presses "Shut down server", or the server dies. Point them at the button rather than letting them close the
    terminal: pressing it is also what wipes every task's `auth.json`, so a run killed any other way
    leaves the credentials they typed sitting in the session directory (git-ignored, but still on
    disk) until they delete them by hand. The browser always keeps its own copy, in its storage for this project (the step-1 form
@@ -100,6 +97,9 @@ the scripts save every output, and a second commit is what once dropped a task's
      in the summary's terms ("fix the lint and try again") and you hand it to a regression-fix
      agent of step 9 (`task-info.cjs --step=9 --render --phase=regression-fix`, the red line in its
      prompt), or they fix it themselves and press "Try again".
+   - `PRECOMMIT_TIMEOUT <errorsPath>` → the hook timed out twice (or its lint daemon did not start
+     twice): not proven, not broken, nothing committed. POST `pr` `failed` with that line; never a
+     fix agent — "Try again" runs it again.
    - `COMMIT_REFUSED <log>` then `CHANGES_KEPT`, `CHANGES_RESTORED` or `CHANGES_LOST <snapshot>` →
      POST `pr` `failed` with the log's decisive line; with `CHANGES_LOST`, tell the user plainly
      that `git -C "<ROOT>" stash apply --index <snapshot>` brings the staged work back.
@@ -129,9 +129,11 @@ the scripts save every output, and a second commit is what once dropped a task's
      and tell the user which part and which step: their call, as for a red pre-commit — a
      regression-fix agent (the `PART <n> RED …` line in its prompt; then press "Try again"), or
      their own fix.
-   - `PARTS_BLOCKED`, `PRECOMMIT_FAILED`, `COMMIT_REFUSED`, `PUSH_FAILED`, `PR_FAILED` → POST `pr`
-     `failed` with that line, as in point 3; pull requests already opened stay, and "Try again"
-     finds them (`PR_EXISTS`). `PART <n> BLOCKED its unit tests ran no test: …` is a part whose
+   - `PARTS_BLOCKED`, `PRECOMMIT_FAILED`, `PRECOMMIT_TIMEOUT`, `COMMIT_REFUSED`, `PUSH_FAILED`,
+     `PR_FAILED` → POST `pr` `failed` with that line, as in point 3; pull requests already opened
+     stay, and "Try again" finds them (`PR_EXISTS`). A timeout (`PRECOMMIT_TIMEOUT`, `PART <n>
+     BLOCKED <step> timed out: …`) is not proven, not broken: never a fix agent, "Try again" runs it
+     again. `PART <n> BLOCKED its unit tests ran no test: …` is a part whose
      test command exited 0 without running one test: the part is NOT proven and nothing was
      pushed — the `reason` carries the runner's own line and the log; never report such a part as
      passing its tests.

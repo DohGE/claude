@@ -8,9 +8,11 @@
 // Seconds instead, with the reason in words.
 //
 // Usage: node e2e-preflight.cjs --root=<working directory> [--project=<main checkout>] [--port=<dev port>]
-//        [--url=<backend or mock URL>]... [--fix]
+//        [--url=<backend or mock URL>]... [--task-dir=<SESSION>/tasks/<id>] [--fix]
 // `--fix` copies the missing local config from the main checkout first (bootstrap-worktree's copier).
-// Prints `PREFLIGHT_OK`, or `PREFLIGHT_FAILED` and one line per problem (FIXED IDENTIFIERS).
+// Prints `PREFLIGHT_OK`, or `PREFLIGHT_FAILED` and one line per problem (FIXED IDENTIFIERS); then
+// `KNOWN_DOWN <url> (<the user's words>)` per URL that does not answer and that the user said would
+// not (environment.cjs: the project's `.claude/doh/environment.json`, the run's plan) - no problem.
 
 const http = require('node:http');
 const https = require('node:https');
@@ -18,17 +20,19 @@ const net = require('node:net');
 const path = require('node:path');
 
 const { copyEnvFiles, copyLocalFiles, tryGit, isLocalConfig } = require('../../fixPr/scripts/worktree.cjs');
+const { knownDown, downEntry } = require('./environment.cjs');
 
 function parseArgs(argv) {
-  const args = { root: '', project: '', port: 0, urls: [], fix: false };
+  const args = { root: '', project: '', port: 0, urls: [], fix: false, taskDir: '' };
   for (const arg of argv) {
     if (arg === '--fix') { args.fix = true; continue; }
-    const m = arg.match(/^--(root|project|port|url)=(.+)$/);
-    if (!m) throw new Error(`Unknown argument ${arg} (expected --root, --project, --port, --url, --fix)`);
+    const m = arg.match(/^--(root|project|port|url|task-dir)=(.+)$/);
+    if (!m) throw new Error(`Unknown argument ${arg} (expected --root, --project, --port, --url, --task-dir, --fix)`);
     if (m[1] === 'url') args.urls.push(m[2]);
     else if (m[1] === 'port') args.port = Number(m[2]);
     else if (m[1] === 'root') args.root = m[2];
     else if (m[1] === 'project') args.project = m[2];
+    else if (m[1] === 'task-dir') args.taskDir = m[2];
   }
   if (!args.root) throw new Error('--root=<working directory> is required');
   return args;
@@ -72,8 +76,10 @@ function reachable(url, timeoutMs = 5000) {
   });
 }
 
-async function preflight({ root, project, port, urls, fix }, seams = {}) {
+// `notes` collects the KNOWN_DOWN lines: a URL the user said will not answer is no problem.
+async function preflight({ root, project, port, urls, fix, taskDir = '', notes = [] }, seams = {}) {
   const problems = [];
+  const known = seams.known || knownDown({ project, taskDir });
   const main = project ? path.resolve(project) : '';
   const tree = path.resolve(root);
   if (main && main.toLowerCase() !== tree.toLowerCase()) {
@@ -90,7 +96,9 @@ async function preflight({ root, project, port, urls, fix }, seams = {}) {
   }
   for (const url of urls) {
     const why = await (seams.reachable || reachable)(url);
-    if (why) problems.push(`unreachable ${url} (${why}) - start the backend or Mockoon, or reconnect the VPN`);
+    const down = why ? downEntry(url, known) : null;
+    if (down) notes.push(`KNOWN_DOWN ${url} (${down.why})`);
+    else if (why) problems.push(`unreachable ${url} (${why}) - start the backend or Mockoon, or reconnect the VPN`);
   }
   return problems;
 }
@@ -98,12 +106,13 @@ async function preflight({ root, project, port, urls, fix }, seams = {}) {
 if (require.main === module) {
   (async () => {
     let problems;
+    const notes = [];
     try {
-      problems = await preflight(parseArgs(process.argv.slice(2)));
+      problems = await preflight({ ...parseArgs(process.argv.slice(2)), notes });
     } catch (err) {
       problems = [String((err && err.message) || err)];
     }
-    process.stdout.write(problems.length ? `PREFLIGHT_FAILED\n${problems.map((p) => `- ${p}`).join('\n')}\n` : 'PREFLIGHT_OK\n');
+    process.stdout.write(`${problems.length ? `PREFLIGHT_FAILED\n${problems.map((p) => `- ${p}`).join('\n')}` : 'PREFLIGHT_OK'}\n${notes.map((n) => `${n}\n`).join('')}`);
     process.exitCode = problems.length ? 1 : 0;
   })();
 }

@@ -5,7 +5,8 @@ are never renumbered; the stepper shows its tile between Mockups and Implementat
 skip it like step 3.
 
 1. POST `{"taskId":"T","step":8,"status":"in_progress","activeStep":8,"progress":5,"currentOperation":"Writing the story"}`.
-2. Spawn the story agent from `references/story-agent.md`, per "Spawning a sub-agent". It picks its
+2. Spawn the story agent from `references/story-agent.md`, per "Spawning a sub-agent"
+   (`doh:pipeline-worker`). It picks its
    sources from what exists — the refinement and mockup results when those steps ran, the task
    description and the uploaded mockups when they did not — so nothing about the switches goes
    into the prompt.

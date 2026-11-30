@@ -80,8 +80,12 @@ test('step 5 is rendered phase by phase: prepare and verify on the step\'s own p
   assert.strictEqual(path.basename(asked.out), 'validation-verify.md');
   const fix = render(task, 9, { run, port: 9999, language: 'Polish', phase: 'regression-fix', renderer });
   assert.deepStrictEqual([path.basename(asked.template), path.basename(asked.out), fix.effort], ['regression-fix-agent.md', 'regression-fix.md', 'high']);
-  assert.deepStrictEqual(render(task, 5, { run, port: 9999, language: 'Polish', renderer }).errors, ['step 5 is rendered phase by phase: --phase=prepare|author|verify']);
-  assert.deepStrictEqual(Object.keys(PHASES[5]), ['prepare', 'author', 'verify']);
+  assert.deepStrictEqual(render(task, 5, { run, port: 9999, language: 'Polish', renderer }).errors, ['step 5 is rendered phase by phase: --phase=prepare|author|verify|regression-fix']);
+  assert.deepStrictEqual(Object.keys(PHASES[5]), ['prepare', 'author', 'verify', 'regression-fix']);
+  // A part the fix-ups of step 6 broke goes to the same fix agent, on the step's own fixer.
+  const six = render(task, 6, { run, port: 9999, language: 'Polish', phase: 'regression-fix', renderer });
+  assert.deepStrictEqual([path.basename(asked.template), six.errors], ['regression-fix-agent.md', []]);
+  assert.strictEqual(path.basename(render(task, 6, { run, port: 9999, language: 'Polish', renderer }).out), 'review.md', 'step 6 without a phase is its review');
 });
 
 test('the language is the run\'s once it has one, and a render without any is refused', () => {
@@ -115,6 +119,7 @@ test('a split task comes with its parts, how many are built, and the exact comma
   assert.match(split.commands.fixups, /--parts=3$/);
   assert.match(split.commands.verifyParts, /verify-parts\.cjs" --root="\/w\/t1" --base="master" --branch="DPXN-1" --parts=3 --project="\/p" --task-dir=".*tasks.t1"$/);
   assert.match(split.commands.partGate, /checks\.cjs" --root="\/w\/t1" --out-dir=".*checks" --changed-since=HEAD$/);
+  assert.strictEqual(split.commands.checkParts, `${split.commands.verifyParts} --quick`);
   // The form's branch is the stack's name even when the state only holds the last part's.
   assert.strictEqual(splitOf({ ...task, step1: { taskSplit: 'A\nB' } }, run, () => false).branch, 'DPXN-1');
   assert.strictEqual(splitOf({ id: 't1', step1: { taskSplit: '' } }, run, git), null);
@@ -130,7 +135,7 @@ test('the steps the user went on without are named, in route order', () => {
 
 test('parseArgs refuses a render it cannot fill', () => {
   assert.throws(() => parseArgs(['--port=9999', '--task=t1', '--render']), /--step/);
-  assert.throws(() => parseArgs(['--port=9999', '--task=t1', '--render', '--step=5']), /phase by phase: --phase=prepare\|author\|verify/);
+  assert.throws(() => parseArgs(['--port=9999', '--task=t1', '--render', '--step=5']), /phase by phase: --phase=prepare\|author\|verify\|regression-fix/);
   assert.throws(() => parseArgs(['--port=9999', '--task=t1', '--render', '--step=5', '--phase=author']), /--spec=/);
   assert.throws(() => parseArgs(['--port=9999', '--task=t1', '--render', '--step=5', '--phase=author', '--spec=../x.spec.cjs']), /--spec=/);
   assert.throws(() => parseArgs(['--port=9999', '--task=t1', '--render', '--step=6', '--phase=verify']), /step 6 has no phase verify/);
@@ -149,7 +154,7 @@ test('every brief the pipeline renders gets every placeholder it holds, and none
     const renders = [2, 3, 4, 6, 7, 8, 9].map((step) => [`step ${step}`, render(task, step, here)]);
     for (const phase of ['prepare', 'verify']) renders.push([`step 5 ${phase}`, render(task, 5, { ...here, phase })]);
     renders.push(['step 5 author', render(task, 5, { ...here, phase: 'author', spec: 'nodes.spec.cjs' })]);
-    renders.push(['step 9 regression-fix', render(task, 9, { ...here, phase: 'regression-fix' })]);
+    for (const step of [5, 6, 9]) renders.push([`step ${step} regression-fix`, render(task, step, { ...here, phase: 'regression-fix' })]);
     for (const [name, result] of renders) {
       assert.deepStrictEqual(result.errors, [], name);
       assert.deepStrictEqual(result.warnings, [], `${name}: a value nobody used is what a renamed placeholder looks like`);

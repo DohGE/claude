@@ -41,7 +41,7 @@
    `node "<SKILL_DIR>/scripts/post-state.cjs" --port PORT '{"taskId":"T","root":"<ROOT>","base":"<BASE>"}' '{"taskId":"T","step":4,"status":"in_progress","activeStep":4,"progress":0}'`
    — the summary names `root`, and the pull request targets `base`.
 2. Spawn the implementation agent from `references/implementation-agent.md`, per "Spawning a
-   sub-agent" (`ROOT` is the one step 4 just fixed, and the root and base are posted first, so
+   sub-agent" (`doh:pipeline-step`; `ROOT` is the one step 4 just fixed, and the root and base are posted first, so
    `task-info.cjs --render` fills `BASE` — the TDD gate compares against it). It reports progress
    itself via POST /api/state and writes code against the `doh:codeReview` checklist of each file's
    kind (its "Coding rulebook" section). A plan of more than three tasks it does not write alone:

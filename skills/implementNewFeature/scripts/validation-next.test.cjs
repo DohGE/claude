@@ -32,6 +32,10 @@ const author = (dir, file, type = 'result') => write(dir, path.join('authors', `
 
 test('a step with nothing on disk starts at prepare', (t) => {
   assert.deepStrictEqual(nextPhase({ taskDir: taskDir(t) }), { next: 'prepare' });
+  // A plan that holds only the backends the user said will not answer (environment.cjs) is none yet.
+  const dir = taskDir(t);
+  write(dir, 'plan.json', { backendsDown: [{ url: 'http://h:8096', why: 'go on' }] });
+  assert.deepStrictEqual(nextPhase({ taskDir: dir }), { next: 'prepare' });
 });
 
 test('the plan hands every spec file to an author of its own, then the suite to verify', (t) => {

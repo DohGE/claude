@@ -6,7 +6,8 @@ It can run any number of times ("Regenerate" is the same step over the same file
 
 1. POST `{"taskId":"T","step":7,"status":"in_progress","activeStep":7,"progress":0}` — this also
    pulls the browser off the summary and onto the step's panel.
-2. Spawn the mockoon agent from `references/mockoon-agent.md`, per "Spawning a sub-agent", on the
+2. Spawn the mockoon agent from `references/mockoon-agent.md`, per "Spawning a sub-agent"
+   (`doh:pipeline-worker`), on the
    model and effort `agents(T)` gives step 7 like any other step. It reads spec/plan (the task
    description and the story when refinement did not run), the contracts and the implemented code,
    and writes `<SESSION>/tasks/T/mockoon.json` (one environment on port 3000, no hostname). The browser

@@ -11,7 +11,7 @@ as its last step.
    (`FIXUPS_KEPT <reason>` → failure protocol). Every part is committed by now, so without it
    `doh:codeReview staged` would review nothing.
 2. Spawn the review agent from `references/review-agent.md`, per "Spawning a sub-agent"
-   (`task-info.cjs --step=6 --render` fills the step's own values: `STEP=6`,
+   (`doh:pipeline-step`; `task-info.cjs --step=6 --render` fills the step's own values: `STEP=6`,
    `STEP_NAME=Code Review`, `REVIEW_SECTION=Code review`, `REPORT_FILE=review-report.md`,
    `DEFAULT_RUNS=one run with no flags`, the walker flags of reviewWalker and the model and effort
    of reviewFixer — "Model and effort").
@@ -28,7 +28,15 @@ as its last step.
 3. `{"type":"result","findingsFixed":N,"findingsRejected":N,"reviewSummary"}` (the agent wrote the
    same object to `<SESSION>/tasks/T/results/step-6.json`, which the final summary is built from:
    keep none of it) → a split task runs `split.commands.fixups` now (`FIXUPS_APPLIED {…}`,
-   `NOTHING_STAGED`, or `FIXUPS_KEPT <reason>` — say that line in the step's report). Then POST
+   `NOTHING_STAGED`, or `FIXUPS_KEPT <reason>` — say that line in the step's report).
+   `FIXUPS_APPLIED` → the parts that moved must still compile on their own: Bash
+   `run_in_background: true`, `split.commands.checkParts` (typecheck, else build; a part not moved
+   is `verified before`). `PARTS_GREEN` → go on. `PARTS_RED <n,…>` → the `PART <n> RED …` lines,
+   verbatim under `## The red lines`, to a regression-fix agent (`task-info.cjs --step=6 --render
+   --phase=regression-fix`, `doh:pipeline-worker`); its `result` → `split.commands.fixups` and
+   `checkParts` again; two fix rounds, then the failure protocol with the red lines.
+   `PARTS_BLOCKED <reason>` → POST it as a `logEntry` and go on: the full check of the parts
+   (step 9, else before the pull requests) settles it. Then POST
    `{"taskId":"T","step":6,"status":"completed","progress":100,"activeStep":<the next step: 5>}`, run
    `node "<SKILL_DIR>/scripts/checkpoint.cjs" --root=<ROOT> --task=T --step=6`, and start the next
    step. On the legacy route this was the task's last step: before completing it, run the
