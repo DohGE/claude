@@ -290,8 +290,18 @@ instead of a whole project's suite:
 
 `{pattern}` becomes the specs as one quoted regular expression, each path escaped (`+`, `(`, `.`
 and the rest) and several joined as `(a|b)` - what `--testPathPattern` and `--test-path-pattern` take.
-`{specs}` becomes the quoted paths themselves. A long list runs as several commands. An entry
-without `related` is not run for single specs; the step says so.
+`{specs}` becomes the quoted paths themselves. A long list runs as several commands.
+
+An entry without `related` (and without `{files}`) gets one derived from its command when the
+command is recognisable: `npm|pnpm|yarn run <script>` whose script is `ng test <project>` (through
+the local Angular CLI, `--test-path-pattern` for the jest builder, `--include` for karma), jest or
+vitest; a direct `ng test <project>`; a direct jest or vitest call. dpx's checks.json named
+`npm run test:dpx` and no `related`, so from 2026-11-24 to 11-27 every `--tests=near` pass of every
+fix agent ran the whole suite: 589 to 2,619 s a test step, 11 of them over the 1,200 s limit, 404 of
+one fix agent's 935 API calls spent waiting for gate results. When nothing can be derived, a near or
+`--specs` pass runs none of that entry's specs and says so in the step's reason (`unscoped: true`, the
+pass answers `partial`); the full pass runs the entry's own command as always. The preflight warns
+once per run about such an entry (`preflight related:`), with the line to add.
 
     node scripts/checks.cjs --root=<worktree> --out-dir=<dir> --specs=projects/web/src/app/+state/tests/items.effects.spec.ts
 
@@ -352,6 +362,35 @@ globs that skip dot-folders, against the absolute path. Three parts of a split t
 implementNewFeature's `verify-parts.cjs` checks its parts out under `doh-parts` and reports a part
 whose suite ran nothing as `BLOCKED`.
 
+`timeout` is a gate whose every failed step timed out — not proven, not broken. A step that times out
+is run once more by `checks.cjs` itself, the same command with twice the time limit, before anything
+is reported (`rerun` on the step and a warning say so); only when it times out again does it stay
+`failed` with `timedOut: true`. One step that failed on the code makes the gate `red` whatever else
+timed out, and a typecheck that only timed out does not skip the tests and the build. The exit code is
+1, as for `red`; the cache never keeps it. Consumers never hand it to a fix, adapt or conflict agent as
+red code, never count it against a fix budget, and report it as a timeout with the step and its log.
+Evidence (2026-11-17 to 11-27): a fix agent of a pull request with no comments made three gate passes
+that all timed out and ended `error` after 194 minutes; two adapt/landing agents were spawned for
+timeouts alone; a restack went through a test timeout and a 2,503 s build timeout before turning green.
+E2E runs (`--only=e2e`) are not re-run: half an hour each, with their own limit and blocked verdict.
+
+A machine that slept through a step counts as a timeout, re-run the same way, and the step's `reason`
+(or `rerun`) says the machine was suspended. Steps had recorded "18 h wall clock" and "2,800 s wall
+for a 1,200 s limit" and were reported red; whole gates were then re-run by hand. Detected two ways:
+the wall clock ran past the time limit by more than two minutes (spawnSync's timer counts only time
+awake), or the wall clock ran more than a minute ahead of the monotonic one during the command.
+
+The pre-commit step (and implementNewFeature's `finish-pr.cjs` commit) retries one failure and no other:
+the project's `eslint_d` failing to start its daemon (`eslint_d: Failed to start daemon – Error: Timed
+out waiting for config` - eslint_d 15 gives a new daemon a fixed 2 s to write its config, and a cold
+ESLint config load in a worktree takes longer). The daemon is restarted first (`eslint_d restart`, when
+the project has it in `node_modules`), and `finish-pr.cjs` puts its pre-commit snapshot back before the
+second commit - lint-staged's revert had once dropped two files from the commit made after it. Failing
+that way twice, the step is `timedOut` with `lintDaemon: true` and the gate `timeout`, never a lint
+error of the code; `finish-pr.cjs` says `PRECOMMIT_TIMEOUT <errorsPath>`, or `COMMIT_REFUSED` with the
+daemon named in the log's first line. It failed four times between 2026-11-19 and 11-30, and agents ran
+`eslint_d restart` by hand 44 times.
+
 ### CI
 
 The collector greps the project's CI files (`Jenkinsfile`, `.github/workflows/*.yml`,
@@ -387,8 +426,8 @@ repairs, and the agent's brief forbids each of them by name.
 The commands themselves are run by `scripts/checks.cjs`, not assembled by the agent: it reads the
 package manager from the lockfile, sets `CI=1` and `FORCE_COLOR=0`, appends the non-interactive flag
 the project's own test runner understands (`--run` for Vitest, `--ci --watchAll=false` for Jest,
-`--watch=false` for Angular and Karma), gives each command a finite timeout, and treats a timeout as a
-failure rather than a hang.
+`--watch=false` for Angular and Karma), gives each command a finite timeout, and runs a command that
+times out once more before it reports a `timeout` - never a hang, never a pass, never red code.
 
 Whether a command passed is its exit code, never the agent's reading of what it printed. A passing
 command's output is never read at all.

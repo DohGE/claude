@@ -204,8 +204,13 @@ function reapTree(rootPid) {
   return doomed;
 }
 
+// `suspendedMs`: how much longer the wall clock ran than the monotonic one - the time the machine
+// spent asleep while the command ran, where the monotonic clock stops during sleep (it does on
+// Linux; on Windows `sleptThrough` below also reads the wall clock against the time limit).
 function defaultRun(command, args, options) {
   const useShell = Boolean(options.shell);
+  const wallStart = Date.now();
+  const monoStart = process.hrtime.bigint();
   const res = spawnSync(useShell ? [command, ...args].join(' ') : command, useShell ? [] : args, {
     cwd: options.cwd,
     env: options.env,
@@ -215,14 +220,88 @@ function defaultRun(command, args, options) {
     shell: useShell,
     windowsHide: true,
   });
+  const drift = (Date.now() - wallStart) - Number((process.hrtime.bigint() - monoStart) / 1000000n);
   const timedOut = Boolean(res.error && (res.error.code === 'ETIMEDOUT' || res.signal));
   const orphans = timedOut ? reapTree(res.pid) : [];
   const parts = [];
   if (res.stdout) parts.push(res.stdout);
   if (res.stderr) parts.push(res.stderr);
   if (res.error && !timedOut) parts.push(`${res.error.message}\n`);
-  return { exitCode: res.status, timedOut, output: parts.join(''), orphans };
+  return { exitCode: res.status, timedOut, output: parts.join(''), orphans, ...(drift > minute ? { suspendedMs: drift } : {}) };
 }
+
+// --- A step that timed out, or ran while the machine slept, is run once more -----------------------
+//
+// A timeout says nothing about the code. A fix agent made three gate passes on a pull request with
+// no comments, every one timed out, and it ended `error` after 194 minutes; adapt and landing agents
+// were spawned for timeouts alone; steps recorded "18 h wall clock" and "2,800 s for a 1,200 s limit"
+// - the machine had been suspended mid-step (2026-11-17 to 11-27). So the script itself runs such a
+// step once more with twice the time limit before it reports anything. Timing out again, the step
+// stays `failed` with `timedOut`, and a gate whose every failed step timed out is `timeout`, not
+// `red`. E2E runs are left alone: half an hour each, and implementNewFeature gives them their own
+// limit and their own blocked verdict.
+const rerunSteps = ['lint', 'typecheck', 'test', 'build', 'static', 'precommit'];
+
+// A machine that slept through a command: the wall clock ran past the time limit by more than the
+// kill and the process reaper take, or the run measured the sleep itself (`suspendedMs`).
+function sleptThrough(outcome, wallMs, timeoutMs) {
+  if (outcome.suspendedMs > 0) return true;
+  return Boolean(outcome.timedOut && timeoutMs > 0 && wallMs - timeoutMs > 2 * minute);
+}
+
+function runWithRerun(run, exec, args, options, clock = Date.now) {
+  const started = clock();
+  const first = run(exec, args, options);
+  const slept = sleptThrough(first, clock() - started, options.timeoutMs);
+  const failed = first.timedOut || first.exitCode !== 0;
+  if (!rerunSteps.includes(options.step) || !(first.timedOut || (slept && failed))) {
+    return slept && failed ? { ...first, suspended: true } : first;
+  }
+  const timeoutMs = options.timeoutMs > 0 ? options.timeoutMs * 2 : options.timeoutMs;
+  const again = clock();
+  const second = run(exec, args, { ...options, timeoutMs });
+  return {
+    ...second,
+    orphans: [...(first.orphans || []), ...(second.orphans || [])],
+    rerun: {
+      first: first.timedOut ? `timed out after ${options.timeoutMs}ms` : `failed (exit code ${first.exitCode})`,
+      timeoutMs,
+      suspended: slept || sleptThrough(second, clock() - again, timeoutMs),
+    },
+  };
+}
+
+// --- The lint daemon's cold start --------------------------------------------------------------------
+//
+// eslint_d 15 gives a daemon it starts a fixed 2 seconds to write its config, and a cold ESLint
+// config load in a worktree takes longer: the project's pre-commit hook (lint-staged running
+// eslint_d) failed four times on it with no lint error in the code, lint-staged's revert once
+// dropped two files from the commit made after it, and agents ran `eslint_d restart` 44 times by
+// hand (2026-11-19 to 11-30). That one failure - and no other - is retried once, after a restart.
+const lintDaemonColdStart = /Failed to start daemon\b[^\r\n]*Timed out waiting for config/;
+
+// The project's eslint_d, as a script node can run without a shell; null when it has none.
+function lintDaemonOf(root) {
+  try {
+    const dir = path.join(root, 'node_modules', 'eslint_d');
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin && pkg.bin.eslint_d;
+    return bin ? path.join(dir, bin) : null;
+  } catch {
+    return null;
+  }
+}
+
+// Restarts the daemon when the project has one. A restart that itself times out waiting for the
+// config still leaves the daemon starting in the background, warm for the run that follows.
+function restartLintDaemon(root, { run = defaultRun, env = process.env } = {}) {
+  const bin = lintDaemonOf(root);
+  if (!bin) return false;
+  run(process.execPath, [bin, 'restart'], { cwd: root, env, timeoutMs: minute, shell: false, step: 'lint-daemon' });
+  return true;
+}
+
+const lintDaemonReason = 'eslint_d\'s daemon did not start in time ("Timed out waiting for config"), on the first run and again after a restart - no lint error of the code: run `eslint_d restart` in the project, then the step again';
 
 // A test command that exits 0 without running one test proves nothing, and a runner told to pass
 // with no tests (jest and vitest `passWithNoTests`, karma without `failOnEmptyTestSuite`) says so
@@ -1050,6 +1129,50 @@ function scriptRelated(packageManager, name, text) {
   return null;
 }
 
+// How `ng test <project>` (the line `ng`) runs single specs: a path pattern for the jest builder,
+// `--include` relative to the project's root for karma and the others; null for any other builder.
+function angularRelated(ng, project) {
+  if (project.select === 'pattern') return `${ng} --test-path-pattern={pattern}`;
+  if (project.select === 'include') {
+    return (specs) => `${ng} ${specs.map((s) => `--include=${shellQuote(path.posix.relative(project.root || '.', posixPath(s)) || posixPath(s))}`).join(' ')}`;
+  }
+  return null;
+}
+
+// The `related` command of a checks.json test entry that names none, read off its command: dpx's
+// `{ "command": "npm run test:dpx" }` had none, so every `--tests=near` pass of every fix agent ran
+// the whole suite - 589 to 2,619 s a test step, 11 of them over the 1,200 s limit, and 404 of a fix
+// agent's 935 API calls spent waiting for gate results (2026-11-24 to 11-27). Recognised: `npm|pnpm|
+// yarn run <script>` whose script is `ng test <project>`, jest or vitest; `ng test <project>`; a jest
+// or vitest call. A template string (or a function of the specs), null when nothing is recognised.
+const runnerPrefix = '(?:npx(?:\\s+--no-install)?\\s+|node\\s+\\S*?)?';
+const ngTestLine = new RegExp(`^${runnerPrefix}ng(?:\\.js)?\\s+test\\s+(?:--project[= ])?([\\w-]+)$`);
+const jestLine = new RegExp(`^${runnerPrefix}jest(?:\\.js|-cli)?(?=\\s|$)`);
+const vitestLine = new RegExp(`^${runnerPrefix}vitest(?:\\.mjs)?(?=\\s|$)`);
+
+function derivedRelated(root, command, scripts = {}) {
+  const line = String(command || '').trim().replace(/\s+/g, ' ');
+  if (!line || line.includes('{files}') || /[;&|<>]/.test(line)) return null;
+  const angular = (name, ng) => {
+    const project = angularTestProjects(root).find((p) => p.name === name);
+    return project ? angularRelated(ng, project) : null;
+  };
+  const called = /^(npm|pnpm|yarn) (?:run(?:-script)? )?([^\s-]\S*)$/.exec(line);
+  if (called) {
+    const text = typeof scripts[called[2]] === 'string' ? scripts[called[2]].trim().replace(/\s+/g, ' ') : '';
+    if (!text || /[;&|<>]/.test(text)) return null;
+    const ng = ngTestLine.exec(text);
+    if (ng) return angular(ng[1], `${angularCli(root)} test ${ng[1]}`);
+    if (!jestLine.test(text) && !vitestLine.test(text)) return null;
+    return `${called[1]} run ${called[2]} -- ${vitestLine.test(text) ? '{specs}' : '{pattern}'}`;
+  }
+  const ng = ngTestLine.exec(line);
+  if (ng) return angular(ng[1], line);
+  if (jestLine.test(line)) return `${line} {pattern}`;
+  if (vitestLine.test(line)) return `${line} {specs}`;
+  return null;
+}
+
 // The test step the gate derives without a config: `{ entries, source, unplaced }`, entries in the
 // shape of a checks.json test entry (`command`, `files`, `related`, and `label` for the messages).
 // null when the project's own `test:unit` / `test` script is the step.
@@ -1070,11 +1193,7 @@ function detectTests(root, scripts, packageManager = 'npm') {
       : testScripts.find((name) => runsIt.test(scripts[name]) && !e2eLike.test(name));
     if (script) placed.add(script);
     const ng = `${cli} test ${project.name}`;
-    let related = null;
-    if (project.select === 'pattern') related = (specs) => `${ng} --test-path-pattern=${shellQuote(specRegex(specs))}`;
-    else if (project.select === 'include') {
-      related = (specs) => `${ng} ${specs.map((s) => `--include=${shellQuote(path.posix.relative(project.root || '.', posixPath(s)) || posixPath(s))}`).join(' ')}`;
-    }
+    const related = angularRelated(ng, project);
     units.push({
       label: `angular.json project ${project.name} (${project.builder})`,
       command: script ? `${pm} run ${script}` : ng,
@@ -1265,6 +1384,7 @@ function runChecksUncached(options) {
   const only = options.only || [];
   let command = options.command || '';
   const run = options.run || defaultRun;
+  const clock = options.clock || Date.now;
   const result = {
     root, packageManager: null, gate: 'skipped', steps: [], errors: [], warnings: [],
   };
@@ -1379,13 +1499,14 @@ function runChecksUncached(options) {
     }
     // The tests and the build compile the code the typecheck just refused: they would fail on the
     // same errors, slowly, while holding a slot (943 s of jest after a 43 s red typecheck, 2026-11-16).
-    if (!options.keepGoing && ['test', 'build'].includes(spec.step) && result.steps.some((s) => s.step === 'typecheck' && s.status === 'failed')) {
+    // A typecheck that only timed out says nothing about the code: the steps after it still run.
+    if (!options.keepGoing && ['test', 'build'].includes(spec.step) && result.steps.some((s) => s.step === 'typecheck' && s.status === 'failed' && !s.timedOut)) {
       result.steps.push(skippedStep(spec, 'typecheck is red: the tests and the build compile the same code - repair the typecheck and run the gate again (--keep-going=yes runs every step)', outDir));
       continue;
     }
     const stepGate = gate || (spec.step === 'test' ? testGate : null);
     if (stepGate) {
-      runConfiguredStep(spec, stepGate, { root, outDir, run, env, changed, specs, scripts, slotCount, slotOptions, tests: options.tests, timeoutMs: options.timeoutMs, result });
+      runConfiguredStep(spec, stepGate, { root, outDir, run, env, changed, specs, scripts, slotCount, slotOptions, tests: options.tests, timeoutMs: options.timeoutMs, result, clock });
       continue;
     }
     const name = command ? null : spec.scripts.find((candidate) => typeof scripts[candidate] === 'string' && !(spec.step === 'test' && placeholderTest.test(scripts[candidate])));
@@ -1410,15 +1531,26 @@ function runChecksUncached(options) {
     const slot = acquireSlot(commandStep || spec.step === 'lint' ? 0 : slotCount, { ...slotOptions, label: `${root} ${spec.step}` });
     const startedAt = Date.now();
     let outcome;
+    const runOptions = { cwd: root, env, timeoutMs, shell: call.shell, step: spec.step };
     try {
-      outcome = run(call.exec, call.args, {
-        cwd: root, env, timeoutMs, shell: call.shell, step: spec.step,
-      });
+      outcome = runWithRerun(run, call.exec, call.args, runOptions, clock);
+      // The hook's lint daemon failed to start: restarted and run once more; failing that way
+      // again, the step is reported as what it is - the daemon - and never as red code.
+      if (spec.step === 'precommit' && !outcome.timedOut && outcome.exitCode !== 0 && lintDaemonColdStart.test(outcome.output || '')) {
+        const restarted = (options.restartLintDaemon || restartLintDaemon)(root, { run, env });
+        const again = runWithRerun(run, call.exec, call.args, runOptions, clock);
+        const stillDown = !again.timedOut && again.exitCode !== 0 && lintDaemonColdStart.test(again.output || '');
+        outcome = { ...again, ...(stillDown ? { timedOut: true, lintDaemon: true } : {}) };
+        result.warnings.push(stillDown
+          ? `The pre-commit hook's eslint_d daemon failed to start twice${restarted ? ', the second time after a restart' : ''}: no lint error of the code was found or ruled out.`
+          : `The pre-commit hook's eslint_d daemon failed to start; ${restarted ? 'restarted, ' : ''}the hook ran once more.`);
+      }
     } finally {
       slot.release();
     }
+    const usedTimeout = outcome.rerun ? outcome.rerun.timeoutMs : timeoutMs;
     recordStep(result, spec, {
-      script: call.script, display: call.display, outcome, durationMs: Date.now() - startedAt, timeoutMs, outDir, slotWaitMs: slot.waitedMs,
+      script: call.script, display: call.display, outcome, durationMs: Date.now() - startedAt, timeoutMs: usedTimeout, outDir, slotWaitMs: slot.waitedMs,
     });
   }
 
@@ -1431,9 +1563,9 @@ function runChecksUncached(options) {
     const args = [staticGateScript, `--project=${root}`, ...(base ? [`--base=${base}`] : [])];
     const timeoutMs = options.timeoutMs || staticStep.timeoutMs;
     const startedAt = Date.now();
-    const outcome = run(process.execPath, args, { cwd: root, env, timeoutMs, shell: false, step: staticStep.step });
+    const outcome = runWithRerun(run, process.execPath, args, { cwd: root, env, timeoutMs, shell: false, step: staticStep.step }, clock);
     recordStep(result, staticStep, {
-      script: null, display: `node static-gate.cjs --project=${root}${base ? ` --base=${base}` : ''}`, outcome, durationMs: Date.now() - startedAt, timeoutMs, outDir,
+      script: null, display: `node static-gate.cjs --project=${root}${base ? ` --base=${base}` : ''}`, outcome, durationMs: Date.now() - startedAt, timeoutMs: outcome.rerun ? outcome.rerun.timeoutMs : timeoutMs, outDir,
       // Its output IS the list of violations, one line each: the excerpt is all of it.
       errorsText: outcome.output,
     });
@@ -1449,7 +1581,10 @@ function runChecksUncached(options) {
       : `No unit test ran: ${testStep.reason}. Name the project's test command in .claude/doh/checks.json ("steps": {"test": ...}) - until then the verdict says green-no-tests, never green.`);
   }
 
-  if (result.steps.some((s) => s.status === 'failed')) result.gate = 'red';
+  // `timeout`: every failed step timed out, twice (or its lint daemon never started) - not proven,
+  // not broken. One step that failed on the code makes the gate red whatever else timed out.
+  const failedSteps = result.steps.filter((s) => s.status === 'failed');
+  if (failedSteps.length > 0) result.gate = failedSteps.every((s) => s.timedOut) ? 'timeout' : 'red';
   // A `--only` pass never looked at every command, so "nothing failed here" is not the
   // answer "the gate is green". Saying green is the one answer this script must never give
   // by accident - the same reason a misspelled `--only` throws above - because the fixing
@@ -1459,7 +1594,8 @@ function runChecksUncached(options) {
   // that ask checkable instead of a promise.
   else if (!commandStep && only.length > 0 && gateSteps.some((spec) => !only.includes(spec.step))) result.gate = 'partial';
   // A --tests=near pass ran the specs next to the change, not every test the change reaches.
-  else if (!commandStep && options.tests === 'near' && result.steps.some((s) => s.step === 'test' && s.status === 'passed')) result.gate = 'partial';
+  // So did one that left out an entry it could not narrow to specs (`unscoped`).
+  else if (!commandStep && options.tests === 'near' && result.steps.some((s) => s.step === 'test' && (s.status === 'passed' || s.unscoped))) result.gate = 'partial';
   // Every command passed, and no unit test was among them: commit-worthy, said apart from green so
   // the agent's report, the landing and the summary can say the tests never ran.
   else if (result.steps.some((s) => s.status === 'passed')) result.gate = result.noTests ? 'green-no-tests' : 'green';
@@ -1470,7 +1606,7 @@ function runChecksUncached(options) {
 // One gate step of a checks.json: each of its commands whose `files` the change touches, `{files}`
 // filled in, in one slot; the step fails with the first command that does.
 // `specs` (--specs): the spec files to run alone, through each entry's `related` command.
-function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs = null, scripts, slotCount, slotOptions = {}, tests = 'related', timeoutMs, result }) {
+function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs = null, scripts, slotCount, slotOptions = {}, tests = 'related', timeoutMs, result, clock = Date.now }) {
   const configured = gate.steps[spec.step];
   if (configured === undefined) {
     result.steps.push({ ...skippedStep(spec, `not configured in ${gate.source}`, outDir), ...(spec.step === 'test' ? { noTests: true } : {}) });
@@ -1488,19 +1624,28 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
   const files = single ? specs : near ? nearSpecsOf(root, changed) : changed;
   const lines = [];
   const reasons = [];
+  let unscoped = false;
   for (const entry of entries) {
     const pattern = entry.files === undefined ? null : new RegExp(entry.files);
     const picked = files === null ? null : files.filter((f) => !pattern || pattern.test(f));
     const needsFiles = entry.command.includes('{files}');
     // A pass over a few specs runs the entry's related command over them, where it has one.
-    if ((single || near) && entry.related && picked.length > 0) {
-      for (const text of relatedLines(entry.related, picked)) lines.push({ text, timeoutMs: entry.timeoutMs, scoped: true });
+    const related = (single || near) && !needsFiles ? entry.related || derivedRelated(root, entry.command, scripts) : entry.related;
+    if ((single || near) && related && picked.length > 0) {
+      for (const text of relatedLines(related, picked)) lines.push({ text, timeoutMs: entry.timeoutMs, scoped: true });
       continue;
     }
+    const noRelated = `${entry.label || `the test command \`${entry.command}\``} has no "related" command and none can be derived from it`;
     if (single && !(needsFiles && picked.length > 0)) {
       reasons.push(picked.length === 0
         ? `no given spec ${entry.label ? `belongs to ${entry.label}` : `matches ${entry.files}`}`
-        : `${entry.label || `the test command \`${entry.command}\``} has no "related" command to run single specs`);
+        : `${noRelated}, so it runs no single spec`);
+      continue;
+    }
+    // Never the whole suite in a pass meant for the specs next to the change: the full pass runs it.
+    if (near && !needsFiles && picked.length > 0) {
+      reasons.push(`${noRelated}: --tests=near ran none of its specs (the full pass runs it; add "related" to ${gate.source.startsWith('detected') ? configFile : gate.source})`);
+      unscoped = true;
       continue;
     }
     if (picked !== null && picked.length === 0 && (pattern || needsFiles)) {
@@ -1516,7 +1661,7 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
     for (const text of texts) lines.push({ text, timeoutMs: entry.timeoutMs, scoped: needsFiles });
   }
   if (lines.length === 0) {
-    result.steps.push(skippedStep(spec, [...new Set(reasons)].join('; '), outDir));
+    result.steps.push({ ...skippedStep(spec, [...new Set(reasons)].join('; '), outDir), ...(unscoped ? { unscoped: true } : {}) });
     return;
   }
   const jestMajor = spec.step === 'test' ? jestMajorOf(root) : 0;
@@ -1529,11 +1674,18 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
   let timedOut = false;
   let orphans = [];
   let usedTimeout = 0;
+  let rerun = null;
+  let suspended = false;
   try {
     for (const line of lines) {
       const call = invocationFor(spec, { command: line.text, scripts, name: null, packageManager: result.packageManager, jestMajor });
       usedTimeout = timeoutMs || line.timeoutMs || spec.timeoutMs;
-      const outcome = run(call.exec, call.args, { cwd: root, env, timeoutMs: usedTimeout, shell: call.shell, step: spec.step });
+      const outcome = runWithRerun(run, call.exec, call.args, { cwd: root, env, timeoutMs: usedTimeout, shell: call.shell, step: spec.step }, clock);
+      if (outcome.rerun) {
+        rerun = rerun || outcome.rerun;
+        usedTimeout = outcome.rerun.timeoutMs;
+      }
+      if (outcome.suspended) suspended = true;
       displays.push(call.display);
       if (spec.step === 'test') empty.push({ scoped: Boolean(line.scoped), said: ranNoTests(outcome.output) });
       outputs.push(lines.length > 1 ? `$ ${call.display}\n${outcome.output || ''}` : outcome.output || '');
@@ -1553,7 +1705,7 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
   recordStep(result, spec, {
     script: null,
     display: displays.join(' ; '),
-    outcome: { exitCode, timedOut, output: outputs.join('\n'), orphans, vacuous, vacuousSuite: silent.some((e) => !e.scoped) },
+    outcome: { exitCode, timedOut, output: outputs.join('\n'), orphans, vacuous, vacuousSuite: silent.some((e) => !e.scoped), rerun, suspended },
     durationMs: Date.now() - startedAt,
     timeoutMs: usedTimeout,
     outDir,
@@ -1574,6 +1726,16 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
   const timedOut = Boolean(outcome.timedOut);
   const orphans = outcome.orphans || [];
   const status = timedOut || outcome.exitCode !== 0 ? 'failed' : 'passed';
+  const rerun = outcome.rerun || null;
+  const asleep = (rerun && rerun.suspended) || outcome.suspended
+    ? '; the machine was suspended (asleep) while it ran - keep it awake until the run ends' : '';
+  // What timed out, said once for the reason and the excerpt's first line.
+  const timeoutSaid = outcome.lintDaemon ? lintDaemonReason
+    : rerun ? `the command ${rerun.first}, and its one re-run timed out after ${timeoutMs}ms${asleep}`
+      : `the command timed out after ${timeoutMs}ms${asleep}`;
+  if (rerun && !timedOut) {
+    result.warnings.push(`The ${spec.label} step ${rerun.first}${asleep}; run once more with twice the time limit, it ${status === 'passed' ? 'passed' : 'failed on its own'}.`);
+  }
   // Exit 0 and not one test run: the step passed nothing. It stays out of `failed` (a change that
   // reaches no test is no broken code) and out of green: `noTests` makes the verdict green-no-tests.
   const silent = spec.step === 'test' && status === 'passed'
@@ -1591,7 +1753,7 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
   try {
     if (status === 'failed') {
       // A timeout is the failure itself, and nothing the command printed says so.
-      const lead = timedOut ? `(the command timed out after ${timeoutMs}ms; what it printed until then:)\n` : '';
+      const lead = timedOut ? `(${timeoutSaid}; what it printed${outcome.lintDaemon ? '' : ' until then'}:)\n` : '';
       fs.writeFileSync(errorsAt, `${lead}${(errorsText !== null ? String(errorsText || '').trim() : extractErrors(outcome.output)) || '(the command printed nothing)'}\n`, 'utf8');
       errorsPath = errorsAt;
     } else if (fs.existsSync(errorsAt)) {
@@ -1619,11 +1781,13 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
     // timed out AND left something running is a different problem from one that just
     // took too long, and the difference decides whether the next run can even start.
     reason: timedOut
-      ? `the command timed out after ${timeoutMs}ms`
+      ? timeoutSaid
         + (orphans.length > 0
           ? `; ${orphans.length} process(es) it had left running were killed (${orphans.join(', ')})`
           : '')
       : vacuousReason,
+    ...(rerun ? { rerun: `${rerun.first}${asleep}; re-run once with ${rerun.timeoutMs}ms` } : {}),
+    ...(outcome.lintDaemon ? { lintDaemon: true } : {}),
     // `suite`: a command that runs every test ran none - never right. `scoped`: only commands over
     // the files of the change, which may reach no test.
     ...(silent ? { noTests: true, vacuous: outcome.vacuous === undefined || outcome.vacuousSuite ? 'suite' : 'scoped' } : {}),
@@ -1638,7 +1802,7 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
 // the JSON, where the caller reads it.
 function exitCodeFor(result) {
   if (result.errors && result.errors.length > 0) return 2;
-  return result.gate === 'red' ? 1 : 0;
+  return result.gate === 'red' || result.gate === 'timeout' ? 1 : 0;
 }
 
 function main() {
@@ -1671,7 +1835,8 @@ module.exports = {
   parseArgs, defaultRun, truncateLog, extractErrors, extraArgsFor, runChecks, exitCodeFor, gateSteps, staticStep, staticGateScript, reapTree,
   precommitCommandFor, jestMajorOf, gateConfigOf, changedFilesOf, expandFiles, acquireSlot, writeResultFile,
   nearSpecsOf, ticketName, detectTests, angularTestProjects, testPlanOf, ciTestGap, ciFilesOf, escapeRegex, specRegex,
-  relatedLines, renderLines, ranNoTests, dotFolderOf,
+  relatedLines, renderLines, ranNoTests, dotFolderOf, derivedRelated, readPackageJson, runWithRerun, sleptThrough,
+  lintDaemonColdStart, lintDaemonOf, restartLintDaemon,
 };
 
 if (require.main === module) main();

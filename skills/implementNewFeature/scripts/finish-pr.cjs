@@ -6,8 +6,9 @@
 // one before it succeeded. Chained by hand in a shell, a refused commit once went unnoticed behind a
 // pipe, the branch was pushed without it, and the commit tried again "to see the error" ran the
 // project's lint-staged a second time, whose restore dropped every staged file of the task. Here a
-// refused commit stops the flow, nothing is retried, and staged work that vanished is put back from
-// a snapshot taken right before the commit.
+// refused commit stops the flow, and staged work that vanished is put back from a snapshot taken
+// right before the commit. The one refusal tried again is the hook's lint daemon failing to start,
+// once, from that snapshot.
 //
 // Usage: node finish-pr.cjs --root=<worktree> --task-dir=<SESSION>/tasks/<id> --branch=<branch> --base=<branch>
 //          --message=<commit message> [--body-file=<path>] [--amend] [--push=<branch>,<branch>…] [--no-pr]
@@ -15,7 +16,8 @@
 // `--push` names every branch to push (a split task's parts; default: --branch); `--no-pr` stops
 // after the push (a split task opens one pull request per part with create-pr.cjs).
 // Prints, one per line and stopping at the first failure (FIXED IDENTIFIERS):
-//   PRECOMMIT_FAILED <errorsPath>; NOTHING_TO_COMMIT or COMMITTED <sha>;
+//   PRECOMMIT_FAILED <errorsPath> (red code) or PRECOMMIT_TIMEOUT <errorsPath> (the hook timed out
+//   twice, or its eslint_d never started: no red code); NOTHING_TO_COMMIT or COMMITTED <sha>;
 //   COMMIT_REFUSED <log> then CHANGES_KEPT, CHANGES_RESTORED or CHANGES_LOST <snapshot>;
 //   PUSHED <branch> or PUSH_FAILED <branch> <reason>; then create-pr.cjs's PR_CREATED / PR_EXISTS / PR_FAILED.
 
@@ -23,7 +25,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const { runChecks } = require('../../fixPr/scripts/checks.cjs');
+const { runChecks, lintDaemonColdStart, restartLintDaemon } = require('../../fixPr/scripts/checks.cjs');
 const { createPr } = require('./create-pr.cjs');
 
 function parseArgs(argv) {
@@ -86,7 +88,8 @@ function finishPr(options, seams = {}) {
     const gate = (seams.checks || runChecks)({ root: options.root, outDir: path.join(options.taskDir, 'checks'), only: ['precommit'] });
     const step = (gate.steps || []).find((s) => s.step === 'precommit');
     if (step && step.status === 'failed') {
-      say(`PRECOMMIT_FAILED ${step.errorsPath || step.logPath || ''}`.trim());
+      // A hook that timed out twice, or whose lint daemon never started, is no red code.
+      say(`${step.timedOut ? 'PRECOMMIT_TIMEOUT' : 'PRECOMMIT_FAILED'} ${step.errorsPath || step.logPath || ''}`.trim());
       return { lines, ok: false };
     }
     git(['add', '-A']);
@@ -95,13 +98,34 @@ function finishPr(options, seams = {}) {
     // The snapshot holds the index and the working tree without touching either.
     const snapshot = git(['stash', 'create']).stdout;
     if (snapshot) git(['update-ref', `refs/doh/${taskId}/before-commit`, snapshot]);
-    const commit = git(options.amend ? ['commit', '--amend', '--no-edit'] : ['commit', '-m', options.message]);
+    const commitOnce = () => git(options.amend ? ['commit', '--amend', '--no-edit'] : ['commit', '-m', options.message]);
+    const refused = (res) => {
+      const now = git(['rev-parse', 'HEAD']).stdout;
+      return res.status !== 0 || !now || now === head;
+    };
+    let commit = commitOnce();
+    let out = commit.out;
+    let daemonDown = false;
+    // The hook's eslint_d failed to start (checks.cjs, lintDaemonColdStart) - the one refusal tried
+    // again: the snapshot put back first, since lint-staged's revert once dropped two files from the
+    // commit made after it (2026-11-30), then the daemon restarted.
+    if (refused(commit) && lintDaemonColdStart.test(commit.out)) {
+      // No snapshot: the tree held no change to lose (an amend of the message alone).
+      const back = !snapshot || (git(['read-tree', '--reset', '-u', snapshot]).status === 0 && git(['diff', '--quiet', snapshot]).status === 0);
+      if (back) {
+        (seams.restartLintDaemon || restartLintDaemon)(options.root);
+        commit = commitOnce();
+        out += `\n--- eslint_d's daemon did not start; restarted, the commit was tried once more ---\n${commit.out}`;
+        daemonDown = lintDaemonColdStart.test(commit.out);
+      }
+    }
     const logDir = path.join(options.taskDir, 'logs');
     fs.mkdirSync(logDir, { recursive: true });
     const log = path.join(logDir, 'commit.log');
-    fs.writeFileSync(log, commit.out);
+    // The log's first line is what the summary quotes: a daemon that never started is said as such.
+    fs.writeFileSync(log, daemonDown ? `eslint_d's daemon did not start in time ("Timed out waiting for config"), twice, the second time after a restart - no lint error of the code: run \`eslint_d restart\` in the project, then press "Create pull request" again.\n${out}` : out);
     const after = git(['rev-parse', 'HEAD']).stdout;
-    if (commit.status !== 0 || !after || after === head) {
+    if (refused(commit)) {
       say(`COMMIT_REFUSED ${log.replace(/\\/g, '/')}`);
       const now = listOf(git(['status', '--porcelain']).stdout);
       if (now.length >= before.length) say('CHANGES_KEPT');
