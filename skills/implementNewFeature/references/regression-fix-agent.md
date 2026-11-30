@@ -36,6 +36,19 @@ pin `git -C "{{ROOT}}"`, your shell starts in `{{PROJECT}}`. NEVER `git commit`.
   that code stand without the later part (inline what it needs, or give it its own small
   equivalent), or move the thing it needs into a file part n already owns. Never "fix" it by
   touching only a later part's lines: part n stays red.
+  When what part n needs is a whole file or folder a later part carries (a new util, a type, a
+  component with its template and spec) — or a spec in part n asserts what only a later part
+  implements — do not rewrite code and never rebase by hand: give that path to the right part,
+  one call (`<branch>` and `<N>` are in the name of the branch `{{ROOT}}` is on,
+  `<branch>-part-<N>`):
+  `node "{{SKILL_DIR}}/scripts/split-fixups.cjs" --root="{{ROOT}}" --base={{BASE}} --branch=<branch> --parts=<N> --take=<project-relative path>:<part> [--take=…]`
+  → `FIXUPS_APPLIED {…,"taken":<files>}`: the task's whole change to that path now belongs to
+  that part (earlier parts hold the path as the base has it, that part and the later ones as the
+  feature ends up); the feature's final tree is unchanged, whatever you staged is folded in the
+  same call, and the old tips stay under `refs/doh/split-backup/`. `FIXUPS_KEPT <reason>` → nothing
+  moved. A path given to an EARLIER part must not need anything a later part adds, and a path
+  given to a LATER part must not be needed by an earlier one — the first lines of `<errorsPath>`
+  name what is missing.
 
 The first suspects are the review's own fixes: `{{SESSION}}/final-review-report.md` lists them,
 run by run, and `git -C "{{ROOT}}" diff refs/doh/{{TASK_ID}}/step-5` (when that ref exists) is
@@ -63,7 +76,12 @@ everything that changed since validation proved the feature.
   → `E2E_PASSED` / `E2E_FAILED <errorsPath>`, `MOCKS_REVERTED`. A test that failed for timing gets
   three runs in a row before you call it stable (`--grep`, three calls).
 - Pre-commit: `git -C "{{ROOT}}" add -A`, then `checks.cjs … --only=precommit`.
-- A part: nothing to run — the orchestrator verifies every part again after you.
+- A part: the step that was red, on that part alone, after your fix is staged and folded
+  (`split-fixups.cjs` as above, with or without `--take`) — background, it can take minutes:
+  `node "{{SKILL_DIR}}/scripts/verify-parts.cjs" --root="{{ROOT}}" --project="{{PROJECT}}" --base={{BASE}} --branch=<branch> --parts=<N> --task-dir="{{SESSION}}" --part=<n> --only=<step>`
+  → `PART <n> GREEN` / `PART <n> RED <step>=<errorsPath>` / `PART <n> BLOCKED <reason>` (a part
+  whose tests ran no test is BLOCKED, never green). The orchestrator verifies every part, every
+  step, again after you.
 - A command that can take more than three minutes runs in the background (Bash
   `run_in_background: true`, output redirected to a file), and you wait for that file in slices:
   `node "{{SKILL_DIR}}/../codeReview/scripts/wait-part.cjs" --path="<file>" --nonempty` →

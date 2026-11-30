@@ -244,6 +244,13 @@ async function runE2e(ctx) {
 function runPrecommit(ctx) {
   const { args, checks, git } = ctx;
   git(['add', '-A']);
+  // Nothing staged: every change is committed, as in a split task once its fixes are folded into
+  // the parts. The hook would look at no file ("lint-staged could not find any staged files") and
+  // exit 0 - that was reported as PRECOMMIT_PASSED, and the lint errors of the parts surfaced only
+  // when a commit ran the real hook (2026-11-30).
+  if (git(['diff', '--cached', '--quiet']).status === 0) {
+    return { line: 'PRECOMMIT_SKIPPED nothing is staged, so the pre-commit gate had no file to check (the parts of a split task are committed)', skipped: true };
+  }
   const result = checks({ root: args.root, outDir: path.join(args.taskDir, 'checks'), only: ['precommit'] });
   const step = stepOf(result, 'precommit');
   if (step.status === 'passed') return { line: 'PRECOMMIT_PASSED' };

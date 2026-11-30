@@ -60,7 +60,9 @@ run that was green. A script costs nothing while it runs; an agent is spawned on
      regression-fix agent as a red regression (its brief knows what a red part means); then
      `split.commands.fixups` and `split.commands.verifyParts` again. Counted with the fix rounds
      of point 3: two in all, then the failure protocol.
-   - `PARTS_BLOCKED <reason>` → failure protocol with that line.
+   - `PARTS_BLOCKED <reason>` → failure protocol with that line (a `PART <n> BLOCKED its unit
+     tests ran no test: …` line among them: the part's test command ran nothing, so it is not
+     proven — the line goes into the failure, never "the parts pass").
 5. Delete `<SESSION>/tasks/T/auth.json` if it exists (the regression run was its last consumer, so
    the credentials die with the step, not with the pipeline), then POST
    `{"taskId":"T","step":9,"status":"completed","progress":100}`, run

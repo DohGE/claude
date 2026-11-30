@@ -114,8 +114,9 @@
 
    It first puts HEAD back on `<branch>-part-<N>` (the index holds the fixes over it), then
    gives every staged hunk to the latest part that wrote the lines it changes (`git blame`; an
-   inserted line goes with the line above it, a line older than the task and a new file with the
-   latest part that touched the file, else the last part), rebuilds each part's commit with its
+   inserted line goes with the line above it, a line older than the task with the latest part
+   that touched the file, else the last part; a NEW file with the earliest part one of whose
+   fixes names it — an import, a templateUrl — else the last part), rebuilds each part's commit with its
    own fixes — the part's own message and author, as `git commit --amend` would — and moves
    every `<branch>-part-<n>` onto it. One line, a FIXED IDENTIFIER:
    `FIXUPS_APPLIED {"<part>":<hunks>}`, `NOTHING_STAGED`, or `FIXUPS_KEPT <reason>` — HEAD is on

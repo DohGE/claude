@@ -413,7 +413,8 @@ reading output: a `passed` step has nothing for you to read, and no output ever 
   reason and go to step 6. **A skipped gate is not a red one.**
 - `gate: "green"` — go to step 6.
 - `gate: "green-no-tests"` — every command passed, and NO unit test ran: the project has no test
-  command the gate knows (`noTests` says why). You may commit: go to step 6. But never call it green:
+  command the gate knows, or its test command ran no test (`No tests found`; `noTests` says why
+  either way). You may commit: go to step 6. But never call it green:
   the `unit tests` line of `## Weryfikacja` says `skipped: <noTests>`, the result file's `gate` is
   `green-no-tests`, and `summary` says first that no unit test ran and that a `test` step in
   `.claude/doh/checks.json` would run them. On 2026-11-18 seven agents reported "green" on a gate

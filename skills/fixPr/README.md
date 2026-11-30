@@ -340,6 +340,18 @@ it is never reported as green: the fix agent's report and result (`gate`), the l
 and the summary all say the tests did not run. A change that touched no project with tests is
 plain `green`: the tests exist, and nothing of theirs changed.
 
+A test command that exits 0 without running one test is `green-no-tests` too, never `green`: a
+runner told to pass with no tests (jest and vitest `passWithNoTests`, karma without
+`failOnEmptyTestSuite`) says so in one quiet line — `No tests found, exiting with code 0`. The
+`test` step then carries `noTests`, `vacuous` (`suite`: a command that runs every test ran none,
+which is never right; `scoped`: only commands over the changed files, `{files}` or `related`, which
+may reach no test) and the runner's line as its `reason`. One known cause is named in that reason: a
+checkout under a folder whose name starts with a dot — jest and vitest match their test files with
+globs that skip dot-folders, against the absolute path. Three parts of a split task were verified
+"green" that way in `.doh-parts` while CI failed a unit test on the same commits (2026-11-30), so
+implementNewFeature's `verify-parts.cjs` checks its parts out under `doh-parts` and reports a part
+whose suite ran nothing as `BLOCKED`.
+
 ### CI
 
 The collector greps the project's CI files (`Jenkinsfile`, `.github/workflows/*.yml`,

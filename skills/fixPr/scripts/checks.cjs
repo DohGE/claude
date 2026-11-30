@@ -224,6 +224,43 @@ function defaultRun(command, args, options) {
   return { exitCode: res.status, timedOut, output: parts.join(''), orphans };
 }
 
+// A test command that exits 0 without running one test proves nothing, and a runner told to pass
+// with no tests (jest and vitest `passWithNoTests`, karma without `failOnEmptyTestSuite`) says so
+// in one quiet line. Three parts of a split task were called green on "No tests found, exiting
+// with code 0" while CI ran 880 suites on the same commits and one failed (2026-11-30): the part
+// checkouts sat under a folder whose name starts with a dot, where jest's globs match no file.
+const noTestMarkers = [
+  /No tests found(?:, exiting with code 0| related to [^\r\n]*)?/i,
+  /No test files found[^\r\n]*/i,
+  /Executed 0 of 0\b[^\r\n]*/,
+  /^\s*0 passing\b[^\r\n]*/m,
+  /^(?:#|ℹ) tests 0\s*$/m,
+];
+const ranTestMarkers = [
+  /\bTests:[^\r\n]*\b[1-9]\d* total\b/,
+  /\bTests\s+[1-9]\d* (?:passed|failed)\b/,
+  /Executed [1-9]\d* of \d+/,
+  /\b[1-9]\d* passing\b/,
+  /^(?:#|ℹ) tests [1-9]\d*\s*$/m,
+];
+
+// The line in which a test command says it ran no test, '' when it ran some or does not say.
+function ranNoTests(output) {
+  const text = String(output == null ? '' : output);
+  if (ranTestMarkers.some((marker) => marker.test(text))) return '';
+  for (const marker of noTestMarkers) {
+    const hit = text.match(marker);
+    if (hit) return hit[0].trim();
+  }
+  return '';
+}
+
+// Why a checkout can run no test at all: jest and vitest match their test files with globs that
+// skip dot-folders, and they match them against the absolute path.
+function dotFolderOf(root) {
+  return path.resolve(root).split(/[\\/]/).find((segment) => /^\.[^.]/.test(segment)) || '';
+}
+
 // The tail is what holds a runner's failure summary - the count, the stack, the
 // first unmatched expectation - so a log too big to keep is cut from the front.
 function truncateLog(output) {
@@ -1407,7 +1444,9 @@ function runChecksUncached(options) {
   const testStep = result.steps.find((s) => s.step === 'test');
   if (testStep && testStep.noTests) {
     result.noTests = testStep.reason;
-    result.warnings.push(`No unit test ran: ${testStep.reason}. Name the project's test command in .claude/doh/checks.json ("steps": {"test": ...}) - until then the verdict says green-no-tests, never green.`);
+    result.warnings.push(testStep.vacuous
+      ? `No unit test ran: ${testStep.reason}. A test command that runs no test proves nothing - the verdict says green-no-tests, never green (log: ${testStep.logPath}).`
+      : `No unit test ran: ${testStep.reason}. Name the project's test command in .claude/doh/checks.json ("steps": {"test": ...}) - until then the verdict says green-no-tests, never green.`);
   }
 
   if (result.steps.some((s) => s.status === 'failed')) result.gate = 'red';
@@ -1455,7 +1494,7 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
     const needsFiles = entry.command.includes('{files}');
     // A pass over a few specs runs the entry's related command over them, where it has one.
     if ((single || near) && entry.related && picked.length > 0) {
-      for (const text of relatedLines(entry.related, picked)) lines.push({ text, timeoutMs: entry.timeoutMs });
+      for (const text of relatedLines(entry.related, picked)) lines.push({ text, timeoutMs: entry.timeoutMs, scoped: true });
       continue;
     }
     if (single && !(needsFiles && picked.length > 0)) {
@@ -1474,7 +1513,7 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
       continue;
     }
     const texts = needsFiles ? expandFiles(entry.command.trim(), picked) : [entry.command.trim()];
-    for (const text of texts) lines.push({ text, timeoutMs: entry.timeoutMs });
+    for (const text of texts) lines.push({ text, timeoutMs: entry.timeoutMs, scoped: needsFiles });
   }
   if (lines.length === 0) {
     result.steps.push(skippedStep(spec, [...new Set(reasons)].join('; '), outDir));
@@ -1485,6 +1524,7 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
   const startedAt = Date.now();
   const outputs = [];
   const displays = [];
+  const empty = [];
   let exitCode = 0;
   let timedOut = false;
   let orphans = [];
@@ -1495,6 +1535,7 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
       usedTimeout = timeoutMs || line.timeoutMs || spec.timeoutMs;
       const outcome = run(call.exec, call.args, { cwd: root, env, timeoutMs: usedTimeout, shell: call.shell, step: spec.step });
       displays.push(call.display);
+      if (spec.step === 'test') empty.push({ scoped: Boolean(line.scoped), said: ranNoTests(outcome.output) });
       outputs.push(lines.length > 1 ? `$ ${call.display}\n${outcome.output || ''}` : outcome.output || '');
       orphans = orphans.concat(outcome.orphans || []);
       if (outcome.timedOut) timedOut = true;
@@ -1504,10 +1545,15 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
   } finally {
     slot.release();
   }
+  // A command over the files of the change (`{files}`, a `related` line) may reach no test and
+  // be right: the step ran none only when no line did. A command that runs the whole suite and
+  // runs nothing is wrong by itself.
+  const silent = empty.filter((e) => e.said);
+  const vacuous = silent.length > 0 && (silent.length === empty.length || silent.some((e) => !e.scoped)) ? silent[0].said : '';
   recordStep(result, spec, {
     script: null,
     display: displays.join(' ; '),
-    outcome: { exitCode, timedOut, output: outputs.join('\n'), orphans },
+    outcome: { exitCode, timedOut, output: outputs.join('\n'), orphans, vacuous, vacuousSuite: silent.some((e) => !e.scoped) },
     durationMs: Date.now() - startedAt,
     timeoutMs: usedTimeout,
     outDir,
@@ -1528,6 +1574,16 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
   const timedOut = Boolean(outcome.timedOut);
   const orphans = outcome.orphans || [];
   const status = timedOut || outcome.exitCode !== 0 ? 'failed' : 'passed';
+  // Exit 0 and not one test run: the step passed nothing. It stays out of `failed` (a change that
+  // reaches no test is no broken code) and out of green: `noTests` makes the verdict green-no-tests.
+  const silent = spec.step === 'test' && status === 'passed'
+    ? (outcome.vacuous !== undefined ? outcome.vacuous : ranNoTests(outcome.output))
+    : '';
+  const dotFolder = silent ? dotFolderOf(result.root || '') : '';
+  const vacuousReason = silent
+    ? `the test command ran no test ("${silent}")`
+      + (dotFolder ? ` - this checkout sits under "${dotFolder}", and jest and vitest match no test file below a folder whose name starts with a dot` : '')
+    : '';
   // Cut from the whole output, not from the truncated log: the first errors, the
   // ones the rest usually follow from, are what truncation drops.
   const errorsAt = path.join(outDir, `${spec.step}.errors.log`);
@@ -1567,7 +1623,10 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
         + (orphans.length > 0
           ? `; ${orphans.length} process(es) it had left running were killed (${orphans.join(', ')})`
           : '')
-      : '',
+      : vacuousReason,
+    // `suite`: a command that runs every test ran none - never right. `scoped`: only commands over
+    // the files of the change, which may reach no test.
+    ...(silent ? { noTests: true, vacuous: outcome.vacuous === undefined || outcome.vacuousSuite ? 'suite' : 'scoped' } : {}),
     ...(slotWaitMs > 0 ? { slotWaitMs } : {}),
   });
 }
@@ -1612,7 +1671,7 @@ module.exports = {
   parseArgs, defaultRun, truncateLog, extractErrors, extraArgsFor, runChecks, exitCodeFor, gateSteps, staticStep, staticGateScript, reapTree,
   precommitCommandFor, jestMajorOf, gateConfigOf, changedFilesOf, expandFiles, acquireSlot, writeResultFile,
   nearSpecsOf, ticketName, detectTests, angularTestProjects, testPlanOf, ciTestGap, ciFilesOf, escapeRegex, specRegex,
-  relatedLines, renderLines,
+  relatedLines, renderLines, ranNoTests, dotFolderOf,
 };
 
 if (require.main === module) main();

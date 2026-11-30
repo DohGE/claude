@@ -1338,3 +1338,68 @@ test('the static step takes --changed-since as its base, answers --only, and ref
   const bad = checks.runChecks({ root, outDir: outDirFor(t), run: fakeRunner(), changedFiles: [] });
   assert.match(bad.errors.join(' '), /step "static" takes true, false/);
 });
+
+// Exit 0 and not one test run (2026-11-30): three parts of a split task were called green on
+// "No tests found, exiting with code 0" while CI ran the suite on the same commits and failed.
+test('a test command that runs no test is no green gate: green-no-tests, with the line the runner printed as the reason', (t) => {
+  const root = makeProject(t, { build: 'ng build app' });
+  configure(root, { steps: { test: { command: 'npm run test:app', files: '^app/' }, build: { command: 'npm run build' } } });
+  const quiet = '\n> x@0.0.0 test:app\n> ng test app --watch=false\n\nNo tests found, exiting with code 0\n';
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run: fakeRunner({ test: { output: quiet } }), changedFiles: ['app/a.ts'] });
+  const step = stepNamed(result, 'test');
+  assert.deepStrictEqual([step.status, step.noTests, step.vacuous], ['passed', true, 'suite']);
+  assert.match(step.reason, /^the test command ran no test \("No tests found, exiting with code 0"\)/);
+  assert.strictEqual(result.gate, 'green-no-tests');
+  assert.match(result.warnings.join(' '), /A test command that runs no test proves nothing/);
+
+  // The same words in the output of a suite that did run tests are no empty run.
+  const ran = checks.runChecks({ root, outDir: outDirFor(t), changedFiles: ['app/a.ts'],
+    run: fakeRunner({ test: { output: 'No tests found related to files changed since last commit.\nTests:       3 passed, 3 total\n' } }) });
+  assert.deepStrictEqual([stepNamed(ran, 'test').vacuous, ran.gate], [undefined, 'green']);
+
+  // A script gate (no checks.json) runs the whole suite too.
+  const plain = makeProject(t, { test: 'vitest run', build: 'vite build' });
+  const none = checks.runChecks({ root: plain, outDir: outDirFor(t), run: fakeRunner({ test: { output: 'No test files found, exiting with code 0\n' } }) });
+  assert.deepStrictEqual([stepNamed(none, 'test').vacuous, none.gate], ['suite', 'green-no-tests']);
+
+  // A red run is red, whatever it says about the tests it did not find.
+  const red = checks.runChecks({ root: plain, outDir: outDirFor(t), run: fakeRunner({ test: { exitCode: 1, output: 'No tests found, exiting with code 1\n' } }) });
+  assert.deepStrictEqual([stepNamed(red, 'test').status, stepNamed(red, 'test').vacuous, red.gate], ['failed', undefined, 'red']);
+});
+
+test('a command over the files of the change may reach no test: `scoped`, and only when no line ran any', (t) => {
+  const root = makeProject(t, {});
+  configure(root, { steps: { test: [
+    { command: 'npx jest --config app/jest.config.ts --findRelatedTests {files}', files: '^app/.*\\.ts$' },
+    { command: 'npx jest --config lib/jest.config.ts --findRelatedTests {files}', files: '^lib/.*\\.ts$' },
+  ] } });
+  const answers = ['No tests found, exiting with code 0\n', 'Tests:       2 passed, 2 total\n'];
+  const mixed = (command, args, options) => ({ exitCode: 0, timedOut: false, output: options.step === 'test' ? answers.shift() : '' });
+  const some = checks.runChecks({ root, outDir: outDirFor(t), run: mixed, changedFiles: ['app/a.ts', 'lib/b.ts'] });
+  assert.deepStrictEqual([stepNamed(some, 'test').vacuous, some.gate], [undefined, 'green'], 'one project reached no test, the other ran its own');
+  const all = checks.runChecks({ root, outDir: outDirFor(t), changedFiles: ['app/a.ts', 'lib/b.ts'],
+    run: fakeRunner({ test: { output: 'No tests found, exiting with code 0\n' } }) });
+  assert.deepStrictEqual([stepNamed(all, 'test').vacuous, all.gate], ['scoped', 'green-no-tests']);
+});
+
+test('ranNoTests reads the line each runner prints; dotFolderOf names the folder that hides test files', () => {
+  assert.strictEqual(checks.ranNoTests('No tests found, exiting with code 0'), 'No tests found, exiting with code 0');
+  assert.strictEqual(checks.ranNoTests('TOTAL: Executed 0 of 0 SUCCESS (0.002 secs / 0 secs)'), 'Executed 0 of 0 SUCCESS (0.002 secs / 0 secs)');
+  assert.strictEqual(checks.ranNoTests('\n  0 passing (1ms)\n'), '0 passing (1ms)');
+  assert.strictEqual(checks.ranNoTests('# tests 0\n# pass 0\n'), '# tests 0');
+  assert.strictEqual(checks.ranNoTests('Executed 12 of 12 SUCCESS'), '');
+  assert.strictEqual(checks.ranNoTests(' Test Files  2 passed (2)\n      Tests  10 passed (10)\n'), '');
+  assert.strictEqual(checks.ranNoTests('  10 passing (2s)\n'), '');
+  assert.strictEqual(checks.ranNoTests(''), '');
+  assert.strictEqual(checks.dotFolderOf(path.join(path.sep, 'w', '.doh-parts', 't1-part-2')), '.doh-parts');
+  assert.strictEqual(checks.dotFolderOf(path.join(path.sep, 'w', 'doh-parts', 't1-part-2')), '');
+});
+
+test('the reason of an empty run names the dot-folder the checkout sits under', (t) => {
+  const holder = fs.realpathSync(tempDir(t, 'fpc-dot-'));
+  const root = path.join(holder, '.parts', 'p1');
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'x', scripts: { test: 'jest' } }));
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run: fakeRunner({ test: { output: 'No tests found, exiting with code 0\n' } }) });
+  assert.match(stepNamed(result, 'test').reason, /this checkout sits under "\.parts", and jest and vitest match no test file below a folder whose name starts with a dot/);
+});

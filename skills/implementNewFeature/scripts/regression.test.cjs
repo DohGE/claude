@@ -37,7 +37,7 @@ function suite(t, { plan = PLAN, mocks = false } = {}) {
 }
 
 // Every seam of the script: the gate, git, the process record, the preflight, the port.
-function seams({ steps = {}, mocksInTree = [], dirty = [''], applyFails = false, backendDown = false, server = ['READY 4400'] } = {}) {
+function seams({ steps = {}, mocksInTree = [], dirty = [''], applyFails = false, backendDown = false, server = ['READY 4400'], staged = true } = {}) {
   const calls = { checks: [], git: [], start: [], cleanup: 0 };
   const grep = [...mocksInTree];
   const diffs = [...dirty];
@@ -52,6 +52,8 @@ function seams({ steps = {}, mocksInTree = [], dirty = [''], applyFails = false,
     git: (args) => {
       calls.git.push(args.join(' '));
       if (args[0] === 'grep') return { status: 0, stdout: (grep.length > 1 ? grep.shift() : grep[0] || ''), out: '' };
+      // `git diff --cached --quiet` exits 1 when something is staged.
+      if (args[0] === 'diff' && args.includes('--cached')) return { status: staged ? 1 : 0, stdout: '', out: '' };
       if (args[0] === 'diff') return { status: 0, stdout: (diffs.length > 1 ? diffs.shift() : diffs[0]), out: '' };
       if (args[0] === 'apply' && !args.includes('-R') && applyFails) return { status: 1, stdout: '', out: 'error: patch failed: src/app.config.ts:12\n' };
       if (args[0] === 'merge-base') return { status: 0, stdout: 'abc123\n', out: '' };
@@ -219,4 +221,14 @@ test('parseArgs names its parts and refuses a path where a spec name belongs', (
   assert.throws(() => parseArgs(['--root=/w', '--task-dir=/s', '--only=unit,lint']), /--only takes unit, e2e, precommit \(not lint\)/);
   assert.throws(() => parseArgs(['--root=/w', '--task-dir=/s', '--spec=../x.spec.cjs']), /bare spec file names/);
   assert.throws(() => parseArgs(['--task-dir=/s']), /--root is required/);
+});
+
+// A split task has every change committed in its parts: the hook would see no staged file and
+// exit 0 ("lint-staged could not find any staged files"), which is no pass.
+test('a pre-commit gate with nothing staged is skipped and said so, never passed', async (t) => {
+  const s = seams({ staged: false });
+  const out = await regression(args(suite(t), { only: ['precommit'] }), s);
+  assert.match(out.lines[0], /^PRECOMMIT_SKIPPED nothing is staged, so the pre-commit gate had no file to check/);
+  assert.deepStrictEqual(out.skipped, ['precommit']);
+  assert.deepStrictEqual(s.calls.checks, [], 'the hook is not run on nothing');
 });

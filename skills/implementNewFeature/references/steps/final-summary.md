@@ -131,7 +131,10 @@ the scripts save every output, and a second commit is what once dropped a task's
      their own fix.
    - `PARTS_BLOCKED`, `PRECOMMIT_FAILED`, `COMMIT_REFUSED`, `PUSH_FAILED`, `PR_FAILED` → POST `pr`
      `failed` with that line, as in point 3; pull requests already opened stay, and "Try again"
-     finds them (`PR_EXISTS`).
+     finds them (`PR_EXISTS`). `PART <n> BLOCKED its unit tests ran no test: …` is a part whose
+     test command exited 0 without running one test: the part is NOT proven and nothing was
+     pushed — the `reason` carries the runner's own line and the log; never report such a part as
+     passing its tests.
 5. Delete `pr-request.json`, and print in the terminal: the commit, the pull request URL(s) or
    the failure. The worktree stays while the server runs (point 8).
 

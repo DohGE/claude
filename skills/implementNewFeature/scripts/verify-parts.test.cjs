@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const { parseArgs, verifyParts } = require('./verify-parts.cjs');
+const { parseArgs, verifyParts, partsFolder } = require('./verify-parts.cjs');
 
 // A project whose gate is its package.json scripts, and a split task on it: part 1 adds a.js,
 // part 2 adds b.js that needs a.js, part 3 breaks the build.
@@ -59,7 +59,7 @@ test('every part is checked out by itself and run through the gate: the broken o
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(taskDir, 'results', 'parts.json'), 'utf8')).verdict, 'PARTS_RED');
   // Nothing is left behind: no worktree, and the task's own checkout untouched on its branch.
   assert.strictEqual(git('worktree', 'list').trim().split('\n').length, 1);
-  assert.ok(!fs.existsSync(path.join(path.dirname(root), '.doh-parts', 't1-part-3')));
+  assert.ok(!fs.existsSync(path.join(path.dirname(root), partsFolder, 't1-part-3')));
   assert.strictEqual(git('rev-parse', '--abbrev-ref', 'HEAD').trim(), 'feat-part-3');
   assert.strictEqual(git('status', '--porcelain').trim(), '');
 });
@@ -108,4 +108,38 @@ test('parseArgs needs the stack and takes only gate steps', () => {
   assert.throws(() => parseArgs(['--root=/w', '--base=master', '--branch=feat', '--task-dir=/s']), /--parts/);
   assert.throws(() => parseArgs(['--root=/w', '--base=master', '--branch=feat', '--parts=2', '--task-dir=/s', '--part=3']), /--part is 1\.\.2/);
   assert.throws(() => parseArgs(['--root=/w', '--base=master', '--branch=feat', '--parts=2', '--task-dir=/s', '--only=e2e']), /--only takes lint, typecheck, test, build \(not e2e\)/);
+});
+
+// 2026-11-30: three parts were called green on "No tests found, exiting with code 0" - their
+// checkouts sat under .doh-parts, where jest matches no test file - and CI failed part 2.
+test('a part whose unit tests ran no test is BLOCKED, never green, and is not remembered as verified', (t) => {
+  const { args, taskDir } = splitRepo(t);
+  const quiet = { step: 'test', status: 'passed', noTests: true, vacuous: 'suite', logPath: path.join(taskDir, 'checks', 'part-2', 'test.log'),
+    reason: 'the test command ran no test ("No tests found, exiting with code 0")' };
+  const roots = [];
+  const checks = (o) => { roots.push(o.root); return { errors: [], steps: [path.basename(o.root) === 't1-part-2' ? quiet : { step: 'test', status: 'passed' }, { step: 'build', status: 'passed' }] }; };
+  const out = verifyParts(args, { ...bare, checks });
+  assert.strictEqual(out.lines[0], 'PART 1 GREEN');
+  assert.match(out.lines[1], /^PART 2 BLOCKED its unit tests ran no test: the test command ran no test \("No tests found, exiting with code 0"\) \(log .*\/checks\/part-2\/test\.log\)$/);
+  assert.deepStrictEqual(out.lines.slice(2), ['PART 3 GREEN', 'PARTS_BLOCKED part 2 could not be verified']);
+  assert.strictEqual(out.verdict, 'PARTS_BLOCKED');
+  // No folder of a part's checkout starts with a dot: below one, jest and vitest find no test file.
+  for (const root of roots) assert.ok(!path.relative(path.dirname(args.root), root).split(/[\\/]/).some((segment) => /^\.[^.]/.test(segment)), root);
+  // Asked again, part 2 runs again; the two green ones do not.
+  roots.length = 0;
+  assert.deepStrictEqual(verifyParts(args, { ...bare, checks }).lines.slice(0, 3).map((l) => l.replace(/ its unit.*$/, '')), ['PART 1 GREEN verified before', 'PART 2 BLOCKED', 'PART 3 GREEN verified before']);
+  assert.deepStrictEqual(roots.map((r) => path.basename(r)), ['t1-part-2']);
+});
+
+test('a change that reaches no test through a files-scoped command stays green; a verdict kept by an older version is not reused', (t) => {
+  const { args, taskDir } = splitRepo(t);
+  const scoped = { errors: [], steps: [{ step: 'test', status: 'passed', noTests: true, vacuous: 'scoped', reason: 'the test command ran no test ("No tests found")' }] };
+  assert.deepStrictEqual(verifyParts({ ...args, part: 1 }, { ...bare, checks: () => scoped }).lines, ['PART 1 GREEN', 'PARTS_GREEN']);
+  // The cache of a version that read an empty test run as a pass: keys without the version mark.
+  const cacheFile = path.join(taskDir, 'checks', 'parts-verified.json');
+  const kept = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  fs.writeFileSync(cacheFile, JSON.stringify(Object.fromEntries(Object.entries(kept).map(([key, value]) => [key.replace(/^v2:/, ''), value]))));
+  let ran = 0;
+  const again = verifyParts({ ...args, part: 1 }, { ...bare, checks: () => { ran += 1; return { errors: [], steps: [{ step: 'build', status: 'passed' }] }; } });
+  assert.deepStrictEqual([again.lines[0], ran], ['PART 1 GREEN', 1]);
 });

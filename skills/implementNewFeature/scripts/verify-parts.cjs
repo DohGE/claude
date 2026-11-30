@@ -19,6 +19,12 @@
 //          [--only=lint,typecheck,test,build] [--part=<n>]
 // A part whose tree was verified green before (the same tree on the same parent) is not run
 // again, so the call before "Create pull request" costs nothing when nothing moved since.
+//
+// Green means the unit tests RAN. A part whose test command exits 0 on "No tests found" is
+// BLOCKED, not green: three parts went to their pull requests that way and CI failed a unit test
+// of part 2 (2026-11-30). The checkouts sat under `.doh-parts`, and jest matches its test files
+// with globs that skip a folder whose name starts with a dot - so the folder has no dot now, and
+// a suite that runs nothing is never read as a pass again, whatever the cause.
 // Prints, per part and then once (FIXED IDENTIFIERS), and writes results/parts.json:
 //   PART <n> GREEN [verified before] | PART <n> RED <step>=<errorsPath>[, …] | PART <n> BLOCKED <reason>
 //   PARTS_GREEN | PARTS_RED <n>[,<n>…] | PARTS_BLOCKED <reason>          exit 0 | 1 | 3
@@ -32,6 +38,7 @@ const { provideDependencies, copyEnvFiles, copyLocalFiles, copyDohConfig, remove
 const { unlinkLinks } = require('./remove-worktree.cjs');
 
 const STEPS = gateSteps.map((s) => s.step);
+const partsFolder = 'doh-parts';
 
 function parseArgs(argv) {
   const args = { root: '', project: '', base: '', branch: '', parts: 0, taskDir: '', only: [...STEPS], part: 0 };
@@ -133,14 +140,16 @@ function verifyParts(args, seams = {}) {
     if (args.part && args.part !== n) continue;
     const commit = tips[n - 1];
     const parent = n === 1 ? start : tips[n - 2];
-    const key = `${git(['rev-parse', `${commit}^{tree}`]).stdout}:${git(['rev-parse', `${parent}^{tree}`]).stdout}:${args.only.join(',')}`;
+    // `v2`: a verdict kept before the gate knew a test run that ran nothing is not trusted.
+    const key = `v2:${git(['rev-parse', `${commit}^{tree}`]).stdout}:${git(['rev-parse', `${parent}^{tree}`]).stdout}:${args.only.join(',')}`;
     if (cache[key] === 'green') {
       lines.push(`PART ${n} GREEN verified before`);
       continue;
     }
     const files = git(['diff', '--name-only', '--diff-filter=d', parent, commit]).stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     // Beside the task's worktree, on the same drive, and short: long paths break tools on Windows.
-    const dir = path.join(path.dirname(path.resolve(args.root)), '.doh-parts', `${path.basename(path.resolve(args.taskDir))}-part-${n}`);
+    // No leading dot in the folder's name: below one, jest and vitest find no test file.
+    const dir = path.join(path.dirname(path.resolve(args.root)), partsFolder, `${path.basename(path.resolve(args.taskDir))}-part-${n}`);
     let why = null;
     let result = null;
     try {
@@ -152,6 +161,9 @@ function verifyParts(args, seams = {}) {
       remove(dir, git);
     }
     if (!why && (result.errors || []).length) why = first(result.errors[0]);
+    // The whole suite ran and ran nothing: the part is not proven, and CI will run what this did not.
+    const silent = why ? null : (result.steps || []).find((s) => s.step === 'test' && s.status === 'passed' && s.vacuous === 'suite');
+    if (silent) why = `its unit tests ran no test: ${silent.reason || 'the test command ran no test'} (log ${slash(silent.logPath || 'not kept')})`;
     if (why) {
       blocked.push(n);
       lines.push(`PART ${n} BLOCKED ${why}`);
@@ -186,4 +198,4 @@ if (require.main === module) {
   process.exitCode = result.verdict === 'PARTS_GREEN' ? 0 : result.verdict === 'PARTS_RED' ? 1 : 3;
 }
 
-module.exports = { parseArgs, verifyParts, checkoutPart, removePart };
+module.exports = { parseArgs, verifyParts, checkoutPart, removePart, partsFolder };
