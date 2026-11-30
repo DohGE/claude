@@ -4,7 +4,7 @@ Read with the Write of a target's cross-file part: `references/cross-file.md` na
 
 ## Coverage gate
 
-Before leaving Step 3 for a target: re-read `target.files` and confirm every entry had its `bundlePath`/`contentPath`/`diffPath` read, its part file written, and either all five points covered (point 3 collected, the other four verdicted) or — for a whole-diff mechanical file — the gate's two questions answered.
+Before leaving Step 3 for a target: re-read `target.files` and confirm every entry had its `bundlePath`/`contentPath`/`diffPath` read (no `diffPath` when its bundle carries `## Diff`), its part file written, and either all five points covered (point 3 collected, the other four verdicted) or — for a whole-diff mechanical file — the gate's two questions answered.
 Analyze any missed file now.
 A target with an unanalyzed file is not done, regardless of diff size or session length.
 

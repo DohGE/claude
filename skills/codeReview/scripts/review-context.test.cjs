@@ -578,6 +578,12 @@ test('auto mode reviews the current branch against its detected base', (t) => {
   assert.match(patch, /^diff --git a\/config\/app\.json b\/config\/app\.json\n/, 'the file\'s own section of the patch');
   assert.match(patch, /^\+ {2}"a": 2$/m);
   assert.doesNotMatch(patch, /src\/a\.ts/, 'and no other file\'s');
+  // A short diff rides in the bundle: the file costs a Read less, and the diff file stays for the rest.
+  assert.strictEqual(modified.diffInBundle, true);
+  const modifiedBundle = fs.readFileSync(modified.bundlePath, 'utf8');
+  assert.ok(modifiedBundle.includes(`\n## Diff\n\n\`\`\`diff\n${patch.replace(/\n$/, '')}\n\`\`\`\n`), modifiedBundle);
+  assert.match(modifiedBundle, /^- diff: w sekcji `## Diff` na końcu tej paczki/m);
+  assert.ok(!t0.start.includes(modified.diffPath) && t0.start.includes(modified.contentPath), t0.start.join('\n'));
   assert.deepStrictEqual(ctx.instructionsCatalog.map((e) => e.id), ['ts']);
   const numbered = fs.readFileSync(ctx.instructionsCatalog[0].numberedPath, 'utf8');
   assert.match(numbered, /^- ts#1: rule$/m, 'the reviewer reads a copy whose bullets carry their address');

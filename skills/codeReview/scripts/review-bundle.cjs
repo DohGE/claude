@@ -563,8 +563,9 @@ function folderListing(filePath, paths) {
 function renderBundle({
   file, kind, instructions, bound = { items: {}, info: [] }, exports = [], members = [], specs = null, candidates = [], factRoot = '',
   partial = false, lineCount = null, partPath = null, batch = null, next = null, mechanical = null, fullPath = null, removed = [], hints = [],
-  folder = [],
+  folder = [], diff = null,
 }) {
+  const diffSection = typeof diff === 'string' ? renderDiffSection(diff) : [];
   const out = [`# ${file.path}`, ''];
   out.push(kind
     ? `- rodzaj: ${kind.name} - ${kind.role}`
@@ -583,7 +584,7 @@ function renderBundle({
   if (file.contentPath && file.readRanges) {
     out.push(`- odczyt treści: plik danych - tylko zakresy ${file.readRanges.map(([from, to]) => `L${from}-${to}`).join(', ')} (Read z offset i limit: ${rangeReads(file.readRanges)}); reszty pliku diff nie dotknął, a fakty skryptu ją obejmują`);
   }
-  if (file.diffPath) out.push(`- diff: ${file.diffPath}`);
+  if (file.diffPath) out.push(diffSection.length ? `- diff: ${diffHere}` : `- diff: ${file.diffPath}`);
   if (partPath) out.push(`- część: ${partPath}`);
   if (batch) out.push(`- partia: ${batch.join(', ')} - przejścia po kolei, części razem w jednej odpowiedzi`);
   if (factRoot) out.push(`- ścieżki w faktach: względem \`${factRoot}/\``);
@@ -602,6 +603,7 @@ function renderBundle({
     if (exports.length > 0) out.push('## Eksporty tego pliku i ich konsumenci', '', ...renderExports(exports, factRoot), '');
     if (removed.length > 0) out.push('## Usunięte deklaracje i ich użycia', '', ...renderRemoved(removed, factRoot), '');
     out.push('## Zapis części', '', `- Zmiana mechaniczna: jeden Write - znaleziska dwóch pytań bramki (o ile są) i marker \`<!-- coverage: ${file.path} mechanical -->\`, bez bloku checklisty.`, '');
+    out.push(...diffSection);
     if (next) out.push('## Dalej', '', ...next, '');
     return `${out.join('\n').replace(/\n+$/, '')}\n`;
   }
@@ -661,8 +663,29 @@ function renderBundle({
     out.push('');
   }
   if (kind && kind.plan.length > 0) out.push(...renderWriteRules({ file, kind, instructions, bound, lineCount }), '');
+  out.push(...diffSection);
   if (next) out.push('## Dalej', '', ...next, '');
   return `${fitBundle(out.join('\n')).replace(/\n+$/, '')}\n`;
+}
+
+// FIXED IDENTIFIER (walk.md Step 3 point 1): the section a short diff rides in, so a file costs
+// two Reads - bundle and content - instead of three. A sample of 12 walkers made 41 Reads of
+// bundles, 51 of contents and 25 of diffs (2026-11-30). The content stays a file of its own: the
+// line numbers its Read prints are the ones every finding cites. A diff past `diffInline`, or with
+// a line the bundle would cut (`bundleCaps.lineChars`), stays a Read of its own.
+const diffHeading = '## Diff';
+const diffHere = `w sekcji \`${diffHeading}\` na końcu tej paczki - osobny Read diffu zbędny`;
+const diffInline = { chars: 12000, lines: 300 };
+function diffInlines(patch) {
+  if (typeof patch !== 'string' || !patch) return false;
+  const lines = patch.replace(/\n$/, '').split('\n');
+  return patch.length <= diffInline.chars && lines.length <= diffInline.lines && lines.every((line) => line.length <= bundleCaps.lineChars);
+}
+// A fence longer than any backtick run of the patch, so a template literal cannot close it.
+function renderDiffSection(patch) {
+  const longest = Math.max(2, ...(patch.match(/`+/g) || []).map((run) => run.length));
+  const fence = '`'.repeat(longest + 1);
+  return [diffHeading, '', `${fence}diff`, ...patch.replace(/\n$/, '').split('\n'), fence, ''];
 }
 
 // Which files share a response: consecutive light ones, up to the batch limits. `entries` are
@@ -879,7 +902,8 @@ function pagesOf(text, limits = pageLimits) {
 // A path with the Reads that take it whole: `<path> (Read: offset 1, limit 900; offset 901)`.
 const pagedRead = (file, pages) => (pages && pages.length > 1 ? `${file} (Read: ${rangeReads(pages)})` : file);
 
-// Every Read a walk opens with: the bundle, the content and the diff of each file of a batch. A
+// Every Read a walk opens with: the bundle, the content and the diff of each file of a batch - the
+// diff only when its bundle does not carry it (`diffInBundle`, the `## Diff` section). A
 // data file read in ranges names them: one Read per range, with its offset and limit.
 // A file past one Read's limit (`bundlePages`, `contentPages`, `diffPages` - pagesOf) is read in
 // pages, each its own Read of the same message.
@@ -887,7 +911,7 @@ function readsOf(files) {
   return files.flatMap((file) => [
     file.bundlePath && pagedRead(file.bundlePath, file.bundlePages),
     file.contentPath && file.readRanges ? `${file.contentPath} (Read: ${rangeReads(file.readRanges)})` : file.contentPath && pagedRead(file.contentPath, file.contentPages),
-    file.diffPath && pagedRead(file.diffPath, file.diffPages),
+    file.diffPath && !file.diffInBundle && pagedRead(file.diffPath, file.diffPages),
   ].filter(Boolean));
 }
 
@@ -1181,7 +1205,7 @@ module.exports = {
   reportedStart, reportedEnd, unverifiedMinFiles, batchLimits, windowLimits, outputCost, walkOutput, crossOutput, crossInScope, windowReplies, windowBriefName, skillDir,
   crossBriefName, crossReplies, questionsOpen, questionIds, crossQuestions, walkRulesPath, bundleCaps,
   bindFile, renderBinding, renderBundle, renderCrossBundle, renderCrossBrief, renderRulebookNotes, factsDocument, fitBundle, renderSkeleton,
-  pageLimits, pagesOf, pagedRead, crossPagesOf, gapsBriefName, gapsReplies, renderGapsBrief,
+  pageLimits, pagesOf, pagedRead, crossPagesOf, gapsBriefName, gapsReplies, renderGapsBrief, diffHeading, diffInline, diffInlines,
   folderListing, planBatches, planWindows, walkTokens, readsOf, readRangesOf, deletionAnchorsOf, textOfRanges, renderNext, renderWindowBrief, renderReported, withReported, rulesOf, partPathOf, lineCountOf, severityText,
   mechanicalLimits, mechanicalClass, limitsOfClass, renderMechanical,
 };

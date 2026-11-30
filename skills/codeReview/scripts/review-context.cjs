@@ -1973,6 +1973,7 @@ function buildContext(options) {
         number: i + 1,
         lineCount: reviewBundle.lineCountOf(reviewedTexts.get(f.path)),
         readChars: (readText === null ? 0 : readText.length) + diffChars,
+        patch: f.diffPath ? patchText : null,
         render: {
           file: f,
           kind,
@@ -2112,12 +2113,23 @@ function buildContext(options) {
         lineCount: b.lineCount,
         partPath: reviewBundle.partPathOf(target.reportPath, b.number, n),
         batch: at && at.batch.length > 1 ? at.batch.map((number) => byNumber.get(number).file.path) : null,
+        diff: b.file.diffInBundle ? b.patch : null,
       };
     };
+    // A short diff rides in its file's bundle (`## Diff`, review-bundle.cjs diffInlines) when the
+    // bundle still takes one Read with it: one Read less per file, none more.
     // The pages of each bundle, cut before any `## Dalej` names them: that section comes last, so
     // the lines above it are the same in the bundle as written, and the last page reads to the end.
+    // Room left for the `partia:` and `## Dalej` lines, which come after this measure.
+    const inlineRoom = { chars: reviewBundle.pageLimits.chars - 4000, lines: reviewBundle.pageLimits.lines - 60 };
+    const bundleText = (b) => reviewBundle.renderBundle({ ...renderedOf(b), ...(b.file.mechanical ? { fullPath: `${b.file.bundlePath}` } : {}) });
     for (const b of bundles) {
-      const pages = reviewBundle.pagesOf(reviewBundle.renderBundle({ ...renderedOf(b), ...(b.file.mechanical ? { fullPath: `${b.file.bundlePath}` } : {}) }));
+      if (reviewBundle.diffInlines(b.patch)) {
+        b.file.diffInBundle = true;
+        if (reviewBundle.pagesOf(bundleText(b), inlineRoom)) delete b.file.diffInBundle;
+        else delete b.file.diffPages;
+      }
+      const pages = reviewBundle.pagesOf(bundleText(b));
       if (pages) b.file.bundlePages = pages;
     }
     for (const b of bundles) {
