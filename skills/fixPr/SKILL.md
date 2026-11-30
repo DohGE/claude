@@ -100,9 +100,9 @@ Without that tool, re-read the file or re-run the command with narrower output.
   that their comment was addressed when it was not.
 - One branch failing never stops the others.
 - The agent ends its work in a fixed order: it fixes the comments, checks every one of them again
-  against the final code and Greps the uses of everything it changed, reviews its own staged change
-  with `/doh:codeReview staged` and applies the findings that leave behaviour as it is, brings the
-  gate green, commits, and lands the commit as its target's `landing` says: `rebase` - onto
+  against the final code and Greps the uses of everything it changed, reviews its own change (itself
+  for a small one, a `/doh:codeReview staged` sub-agent for a larger one) and applies the findings
+  that leave behaviour as it is, brings the gate green, commits, and lands the commit as its target's `landing` says: `rebase` - onto
   `origin/<pr.base>` (a conflict or a red gate after the rebase → it stays un-rebased) and push, with
   `--force-with-lease` pinned to the remote state it started from when the rebase rewrote the branch;
   `keep-base` - the bottom of a stack: rebased only when it no longer merges into its base, since a
@@ -262,7 +262,8 @@ Parse the JSON from stdout:
 - Report every other `errors[]` entry to the user immediately, in Polish. Each one names the branch it
   belongs to and drops only that branch.
 - Report every `warnings[]` entry, in Polish. A branch whose pull request has no open comments is a
-  warning about SCOPE, not a failure: that branch still runs, for its gate alone. Say it that way.
+  warning about SCOPE, not a failure: that branch runs for its gate alone - unless CI is green on its
+  head (Step 3). Say it that way.
   A warning several branches share comes once, naming them (`<branch>` stands for each one's name).
   `preflight token: GH_TOKEN was rejected; used git credential` → the run goes on with the working
   token; tell the user to unset or refresh the refused one.
@@ -281,15 +282,20 @@ threads are open, how many were already resolved and skipped, how many conversat
 review summaries there are — under `--local`, how many of the named findings each branch's reports
 held and how many are `stale`. Name every stack bottom-first (`part-1 ← part-2 ← …`): its parts are
 fixed side by side and land one after another. `candidates: 0` is reported as "no open comments;
-this branch runs for its checks only", never as a skip.
+this branch runs for its checks only, or not at all when CI is green on its head".
 
 **`--dry-run` stops here**, after that listing. It stays comment-only on purpose: reporting on the
 gate would need a worktree and a dependency install, which is exactly what `--dry-run` exists not to
 do. Say so if the user expected the checks in it.
 
-### Step 2b — What the stack's split left out (a stack of two parts or more)
+### Step 2b — What the stack's split left out, and whether its bottom merges (a stack of two parts or more, or a `keep-base` target)
 
     node "<SKILL_DIR>/scripts/stack-preflight.cjs" --run="<runPath>"
+
+`baseConflicts` names each bottom that no longer merges into its base (`bottoms[]`: `files`). Before
+any launch, unless `--no-push`, run Step 2a for that stack (as `--restack` would), then Step 2 and
+this step again: the fixes then land once, on a bottom that merges. Report it in Polish with the
+files. `merges: null` → report it; the run goes on.
 
 From git alone, in seconds: each part's changed files, their relative and tsconfig-alias imports,
 and every import of a file only a later part adds. It writes each target's `leaks` (its own) and
@@ -326,12 +332,17 @@ workers' briefs are rendered from. Parse its JSON:
 - `errors[]` non-empty → that branch is OUT of the run: report the error in Polish and move to the
   next target. The errors are deliberate refusals of worktree.cjs, each with the fix in its text,
   and none of them is something to work around: the branch is checked out somewhere AND holds
-  commits origin does not have; it has no `origin/<branch>`; it has diverged from `origin/<branch>`;
+  commits that exist nowhere else (named); it has no `origin/<branch>`; it has diverged from `origin/<branch>`;
   a folder is in the way that holds something of its own (a registered worktree, a `.git`, a link,
   a file the branch does not have). A placeholder error names a template - report it as a plugin
   defect.
+- `skipped` → nothing to fix and CI green on the head (`sha`): no brief, no agent. Report it in Polish
+  ("brak komentarzy, CI zielone - bez agenta"); it counts as spawned, and its agent as ended with
+  `result` (`resultPath`): Step 5 at once. A held part keeps its worktree for its landing.
 - `heldBy` → the branch is checked out by the user; it is worked on `doh-fixpr/<branch>` and pushed
-  to `origin/<branch>`. The summary tells the user to `git pull --rebase` in that checkout.
+  to `origin/<branch>`. The summary tells the user to `git pull --rebase` in that checkout. A
+  warning that the local branch is a stale copy (every commit origin lacks already on origin) names
+  the copy left as it is: report it with its command.
 - `mainBroken: true` → the main checkout has no `node_modules`, or it misses packages its
   `package.json` declares, so no worktree can link it or have a gate. No worktree installs in its
   place: an install next to (or through) a link to that folder is what emptied it on 2026-11-18.
@@ -366,8 +377,8 @@ back by worktree.cjs itself; never `git checkout` it by hand.
 ## Step 4 — One background agent per branch
 
 When its launch's notification has arrived (Step 3, in `targets` order): Agent tool,
-`subagent_type: "general-purpose"`, background. The prompt is short and points at the rendered
-brief — it never repeats it:
+`subagent_type: "doh:pipeline-step"` when your Agent tool lists that type, else `general-purpose`,
+background. The prompt is short and points at the rendered brief — it never repeats it:
 
     Your complete instructions are in the file <promptPath>. Read it in full with the Read tool
     before doing anything else, then follow it exactly. It is already resolved: every path,
@@ -436,18 +447,23 @@ A stack lands bottom-up; a branch outside any stack lands when its agent ends.
      cut to the conflicting files - or the files and names of the red step's errors - and those names
      (`PARENT_DIFF`), and the whole diff as a file the agent greps only when it must
      (`PARENT_DIFF_FULL`); never copy those into `--set=` flags yourself. Spawn it like a fix agent
-     (Step 4, pointing at that file). Its `result` → `fixpr-after.cjs` with its `commit` and
+     (Step 4, pointing at that file), but `subagent_type: "doh:pipeline-worker"` when listed, else
+     `general-purpose`. Its `result` → `fixpr-after.cjs` with its `commit` and
      `pushed`; its `error` → like an agent's error. An `error` that ends in a choice (A/B) is a
      question for the user: ask it (AskUserQuestion), then send the answer to that same agent
      (SendMessage) - it resumes with the rerere record of the files it already settled.
-   - `gate-red` without `briefVars`, `push-rejected`, `error` → like an agent's `{"type":"error"}`:
-     nothing resolved, the worktree kept; name the red steps (`redSteps[].errorsPath`) or the refusal.
+   - `gate-red` without `briefVars`, `gate-timeout`, `push-rejected`, `error` → like an agent's
+     `{"type":"error"}`: nothing resolved, the worktree kept; name the red steps
+     (`redSteps[].errorsPath`), the refusal, or each timed-out step with its log
+     (`timedOutSteps[]`) as a timeout - not red, nothing for a landing agent.
      An `error` that names a missing `user.name`/`user.email` (git cannot write the moved commits)
      or an old tip the part is not built on is the user's to fix: report it as written, never as a conflict.
    The parts above it wait for this one, whatever the outcome: a part that did not land leaves
    `origin/<branch>` where it was, and its children move onto that.
 3. **An agent that ended with `error`**: `fixpr-after.cjs --run="<runPath>" --branch="<branch>" --keep-worktree=yes`
    - it records the outcome and checks the comments; nothing is resolved, removed or landed above it.
+   A result file with `gate: "timeout"` is a gate step that timed out twice, not red code: report it
+   so, and spawn nothing for it.
 4. Read each `fixpr-after.cjs` answer: `verify.ok` false or `resolve.failed`/`unverified` go into the
    summary (the script prints them). `resolve.failed` and `resolve.replyFailed` hold one
    `{ error, count, ids }` per distinct error: report each error once, with its count; `keptWorktree`
@@ -520,11 +536,12 @@ part the user acts on), what was answered, the `--local` findings not fixed, the
 check per branch (each resolve or reply error once, with its count; a `--resolve-only` run again
 with its final state), the self-review's report and counts, every `stackImpact` (one line per
 name, parts as ranges, paths cut to their distinct tail), the files nobody looked
-at (`uiUnverified`), the visual checks, the gate per branch with every still-red step's log and
-every branch committed on `green-no-tests` (no unit test ran: never call it green), what CI said
+at (`uiUnverified`), the visual checks, the gate per branch with every still-red step's log, every
+timed-out step's log apart from them, every branch committed on `green-no-tests` (no unit test ran:
+never call it green) and every branch no agent ran for (no comments, CI green), what CI said
 per pushed branch (Step 5b: green, red with its decisive lines, or still running), every
 stack bottom-first with each pair that does not sit on its parent (restack.cjs verify) and its
-command, the checkouts to `git pull --rebase`, and every commit a re-spawned agent built on
+command, whether each bottom still merges into its base, the checkouts to `git pull --rebase`, and every commit a re-spawned agent built on
 (`priorCommits`). Your final message is that text as it is,
 followed only by what no file holds: errors and warnings of Steps 1-5 not reported yet, the lessons
 added in 5c with their files, the cascade's rows, and the note on a missing `visual` key.
@@ -542,7 +559,8 @@ the user has not been told about yet.
 | "The push was rejected, I will rebase and retry" | The agent already rebased once, onto the base, and pushed with a lease pinned to where the remote stood when it started. A rejection means somebody pushed during the run: a second rebase or a bare force would throw their work away. Leave the commit local and say so. |
 | "The thread is obviously handled, resolve it too" | Only ids the agent returned in `fixedThreadIds`, and only after a push. Everything else is a public claim you cannot back. |
 | "The gate failed but the fixes look right" | A red gate means no commit. The worktree stays for the user to inspect — that is the outcome, not a problem to route around. |
-| "This branch has no open comments, there is nothing to do" | A run is responsible for the whole pull request. A branch with every comment resolved and a red build is precisely the one the user wants finished; it gets a worktree and an agent like any other. |
+| "The gate timed out - an agent should repair it" | `timeout` is not red code: the script already ran the step again with twice the limit. Report the step and its log; no agent, no landing agent. |
+| "This branch has no open comments, there is nothing to do" | A run is responsible for the whole pull request. Only a green CI on its head (the launch reads it) spares it an agent; red, running or silent CI and it gets a worktree and an agent like any other. |
 | "The gate is red — let me run `npm test` and see" | You never run the project's commands. That is the agent's work, inside its worktree; running them in the user's checkout uses the wrong tree and puts the output in the context you keep empty on purpose. |
 | "The agent only repaired the build, I will still call the commit `CR`" | The message is whatever the agent reported in `commitMessage`. Renaming it in the summary describes a commit that is not in the branch. |
 | "Nothing was committed, so I will clean up the worktree" | An uncommitted worktree holds work. Removing it destroys it; git refuses for the same reason. |

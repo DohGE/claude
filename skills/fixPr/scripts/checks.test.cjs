@@ -237,7 +237,96 @@ test('a timeout is a failure, never a hang reported as a pass', (t) => {
   assert.strictEqual(step.timedOut, true);
   assert.match(step.reason, /timed out/i);
   assert.match(fs.readFileSync(step.errorsPath, 'utf8'), /^\(the command timed out after \d+ms/);
-  assert.strictEqual(result.gate, 'red');
+  // Not proven, not broken: its own verdict, and an exit code that is not green's.
+  assert.strictEqual(result.gate, 'timeout');
+  assert.strictEqual(checks.exitCodeFor(result), 1);
+});
+
+// A runner answering each call of one step from a list, in order; the last answer repeats.
+function sequenceRunner(byStep) {
+  const calls = [];
+  const run = (command, args, options) => {
+    calls.push({ command, args, options });
+    const list = byStep[options.step] || [{}];
+    const answer = list[Math.min(calls.filter((c) => c.options.step === options.step).length - 1, list.length - 1)];
+    return { exitCode: answer.exitCode === undefined ? 0 : answer.exitCode, timedOut: Boolean(answer.timedOut), output: answer.output || '', ...(answer.suspendedMs ? { suspendedMs: answer.suspendedMs } : {}) };
+  };
+  run.calls = calls;
+  return run;
+}
+
+test('a step that times out is run once more with twice the limit before anything is reported', (t) => {
+  const root = makeProject(t, { lint: 'eslint .', test: 'vitest', build: 'vite build' });
+  const passes = sequenceRunner({ test: [{ exitCode: null, timedOut: true }, { exitCode: 0, output: 'Tests 3 passed' }] });
+  const green = checks.runChecks({ root, outDir: outDirFor(t), run: passes, timeoutMs: 1000 });
+  const testCalls = passes.calls.filter((c) => c.options.step === 'test');
+  assert.deepStrictEqual(testCalls.map((c) => c.options.timeoutMs), [1000, 2000]);
+  assert.strictEqual(green.gate, 'green');
+  assert.match(stepNamed(green, 'test').rerun, /timed out after 1000ms; re-run once with 2000ms/);
+  assert.match(green.warnings.join(' '), /unit tests step timed out after 1000ms; run once more with twice the time limit, it passed/);
+
+  const twice = checks.runChecks({ root, outDir: outDirFor(t), run: sequenceRunner({ test: [{ exitCode: null, timedOut: true }] }), timeoutMs: 1000 });
+  assert.strictEqual(twice.gate, 'timeout');
+  assert.match(stepNamed(twice, 'test').reason, /^the command timed out after 1000ms, and its one re-run timed out after 2000ms$/);
+
+  // A re-run that fails on the code is red like any failure, and a timeout beside a red step too.
+  const code = checks.runChecks({ root, outDir: outDirFor(t), run: sequenceRunner({ test: [{ exitCode: null, timedOut: true }, { exitCode: 1, output: '1 failing' }] }), timeoutMs: 1000 });
+  assert.strictEqual(code.gate, 'red');
+  const mixed = checks.runChecks({ root, outDir: outDirFor(t), run: sequenceRunner({ lint: [{ exitCode: 1 }], test: [{ timedOut: true, exitCode: null }] }), timeoutMs: 1000 });
+  assert.strictEqual(mixed.gate, 'red');
+  // Nothing but a timeout is run twice.
+  const red = sequenceRunner({ test: [{ exitCode: 1, output: '1 failing' }] });
+  checks.runChecks({ root, outDir: outDirFor(t), run: red });
+  assert.strictEqual(red.calls.filter((c) => c.options.step === 'test').length, 1);
+});
+
+test('a configured step that times out is run once more too, and a timeout verdict is never cached', (t) => {
+  const root = makeProject(t, {});
+  configure(root, { steps: { build: { command: 'npx tsc -b' }, test: false } });
+  commitAll(root, 'one');
+  const run = sequenceRunner({ build: [{ exitCode: null, timedOut: true }] });
+  const first = checks.runChecks({ root, outDir: outDirFor(t), run, cache: true, timeoutMs: 500 });
+  assert.strictEqual(first.gate, 'timeout');
+  assert.deepStrictEqual(run.calls.map((c) => c.options.timeoutMs), [500, 1000]);
+  const second = checks.runChecks({ root, outDir: outDirFor(t), run, cache: true, timeoutMs: 500 });
+  assert.strictEqual(second.cached, undefined, 'a timeout proves nothing about the tree');
+  assert.strictEqual(run.calls.length, 4);
+});
+
+test('a typecheck that only timed out does not skip the tests and the build', (t) => {
+  const root = makeProject(t, { typecheck: 'tsc --noEmit', test: 'vitest', build: 'vite build' });
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run: sequenceRunner({ typecheck: [{ exitCode: null, timedOut: true }] }) });
+  assert.deepStrictEqual(result.steps.map((s) => s.status), ['skipped', 'failed', 'passed', 'passed']);
+  assert.strictEqual(result.gate, 'timeout');
+});
+
+test('a step the machine slept through is a timeout re-run once, and its reason says the machine slept', (t) => {
+  const root = makeProject(t, { build: 'vite build' });
+  // The wall clock: a 1,200 s limit, 2,800 s gone when the step comes back.
+  let now = 0;
+  const ticks = [0, 2800 * 1000, 2800 * 1000, 2800 * 1000 + 50];
+  const clock = () => (ticks.length ? (now = ticks.shift()) : now);
+  const run = sequenceRunner({ build: [{ exitCode: null, timedOut: true }, { exitCode: 0 }] });
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run, timeoutMs: 1200 * 1000, clock });
+  assert.strictEqual(stepNamed(result, 'build').status, 'passed');
+  assert.deepStrictEqual(run.calls.map((c) => c.options.timeoutMs), [1200 * 1000, 2400 * 1000]);
+  assert.match(stepNamed(result, 'build').rerun, /suspended \(asleep\)/);
+  // The run measured the sleep itself, and the command failed after it: run once more.
+  const slept = sequenceRunner({ build: [{ exitCode: 1, suspendedMs: 5 * 60 * 1000 }, { exitCode: null, timedOut: true }] });
+  const twice = checks.runChecks({ root, outDir: outDirFor(t), run: slept, timeoutMs: 1000 });
+  assert.strictEqual(slept.calls.length, 2);
+  assert.strictEqual(twice.gate, 'timeout');
+  assert.match(stepNamed(twice, 'build').reason, /^the command failed \(exit code 1\), and its one re-run timed out after 2000ms; the machine was suspended/);
+  assert.strictEqual(checks.sleptThrough({ timedOut: true }, 1260 * 1000, 1200 * 1000), false, 'the kill and the reaper take a while');
+  assert.strictEqual(checks.sleptThrough({ timedOut: true }, 1500 * 1000, 1200 * 1000), true);
+});
+
+test('an E2E run is never re-run by the gate', (t) => {
+  const root = makeProject(t, {});
+  const run = sequenceRunner({ e2e: [{ exitCode: null, timedOut: true }] });
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run, only: ['e2e'], command: 'npx playwright test' });
+  assert.strictEqual(run.calls.length, 1);
+  assert.strictEqual(result.gate, 'timeout');
 });
 
 test('the test step carries the non-interactive flag its runner understands', (t) => {
@@ -845,6 +934,47 @@ test('precommit runs lint-staged without its backup stash, else the hook itself,
   assert.deepStrictEqual(checks.parseArgs(['--root=/a', '--out-dir=/b', '--only=precommit']).only, ['precommit']);
 });
 
+const coldStart = '✖ eslint_d --fix --config projects/dpx/eslint.config.mjs "a.ts":\neslint_d: Failed to start daemon – Error: Timed out waiting for config\n[FAILED] prettier --write [SIGKILL]\nhusky - pre-commit hook exited with code 1 (error)\n';
+
+test('the pre-commit hook\'s lint daemon failing to start is retried once, after a restart', (t) => {
+  const root = makeProject(t, {});
+  const restarts = [];
+  const restartLintDaemon = (at) => { restarts.push(at); return true; };
+  const run = sequenceRunner({ precommit: [{ exitCode: 1, output: coldStart }, { exitCode: 0 }] });
+  const ok = checks.runChecks({ root, outDir: outDirFor(t), only: ['precommit'], precommitCommand: () => 'npx lint-staged', restartLintDaemon, run });
+  assert.deepStrictEqual([run.calls.length, restarts, stepNamed(ok, 'precommit').status], [2, [root], 'passed']);
+  assert.match(ok.warnings.join(' '), /eslint_d daemon failed to start; restarted, the hook ran once more/);
+
+  const down = checks.runChecks({ root, outDir: outDirFor(t), only: ['precommit'], precommitCommand: () => 'npx lint-staged', restartLintDaemon,
+    run: sequenceRunner({ precommit: [{ exitCode: 1, output: coldStart }] }) });
+  const step = stepNamed(down, 'precommit');
+  // What it is, never a lint error of the code: the timeout verdict, and the daemon named.
+  assert.deepStrictEqual([step.status, step.timedOut, step.lintDaemon, down.gate], ['failed', true, true, 'timeout']);
+  assert.match(step.reason, /eslint_d's daemon did not start in time .* no lint error of the code/);
+  assert.match(fs.readFileSync(step.errorsPath, 'utf8'), /^\(eslint_d's daemon did not start in time/);
+
+  // Any other failure of the hook runs once.
+  const lint = sequenceRunner({ precommit: [{ exitCode: 1, output: 'src/a.ts\n  4:1  error  restricted import' }] });
+  const red = checks.runChecks({ root, outDir: outDirFor(t), only: ['precommit'], precommitCommand: () => 'npx lint-staged', restartLintDaemon, run: lint });
+  assert.deepStrictEqual([lint.calls.length, red.gate], [1, 'red']);
+  // Fixed on the first retry, then failing on the code: red.
+  const thenCode = checks.runChecks({ root, outDir: outDirFor(t), only: ['precommit'], precommitCommand: () => 'npx lint-staged', restartLintDaemon,
+    run: sequenceRunner({ precommit: [{ exitCode: 1, output: coldStart }, { exitCode: 1, output: 'src/a.ts\n  4:1  error  x' }] }) });
+  assert.strictEqual(thenCode.gate, 'red');
+});
+
+test('restartLintDaemon runs the project\'s eslint_d restart, and does nothing without one', (t) => {
+  const root = makeProject(t, {});
+  const run = fakeRunner();
+  assert.strictEqual(checks.restartLintDaemon(root, { run }), false);
+  assert.strictEqual(run.calls.length, 0);
+  fs.mkdirSync(path.join(root, 'node_modules', 'eslint_d', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'node_modules', 'eslint_d', 'package.json'), JSON.stringify({ bin: { eslint_d: 'bin/eslint_d.js' } }));
+  assert.strictEqual(checks.restartLintDaemon(root, { run }), true);
+  assert.deepStrictEqual([run.calls[0].command, run.calls[0].args, run.calls[0].options.cwd], [process.execPath, [path.join(root, 'node_modules', 'eslint_d', 'bin', 'eslint_d.js'), 'restart'], root]);
+  assert.ok(!checks.lintDaemonColdStart.test('eslint_d: Failed to start daemon – Error: spawn EPERM'), 'only the config wait');
+});
+
 // The project's own gate, when its package.json scripts are not it: dpx has `test:dpx` and a
 // `build` of three apps, so the gate of 2026-11-03 ran three builds per pass and no test at all.
 function configure(root, config) {
@@ -1235,17 +1365,69 @@ test('a checks.json test entry runs its related command over single specs', (t) 
   const root = makeProject(t, {});
   configure(root, { steps: { test: [
     { command: 'npx jest --config a/jest.config.ts', files: '^a/', related: 'npx jest --config a/jest.config.ts --testPathPattern {pattern}' },
+    // No `related`: one is derived from the jest call.
     { command: 'npx jest --config b/jest.config.ts', files: '^b/' },
+    // Nothing to derive it from: never run for single specs, and the step says why.
+    { command: 'npx nx test c', files: '^c/' },
   ] } });
   const run = fakeRunner();
-  const result = checks.runChecks({ root, outDir: outDirFor(t), run, specs: ['a/+x.spec.ts', 'b/y.spec.ts'], only: ['test'] });
-  assert.deepStrictEqual(run.calls.map((c) => c.command.split(' --ci')[0]), [`npx jest --config a/jest.config.ts --testPathPattern ${q('a/\\+x\\.spec\\.ts')}`]);
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run, specs: ['a/+x.spec.ts', 'b/y.spec.ts', 'c/z.spec.ts'], only: ['test'] });
+  assert.deepStrictEqual(run.calls.map((c) => c.command.split(' --ci')[0]), [
+    `npx jest --config a/jest.config.ts --testPathPattern ${q('a/\\+x\\.spec\\.ts')}`,
+    `npx jest --config b/jest.config.ts ${q('b/y\\.spec\\.ts')}`,
+  ]);
   assert.match(stepNamed(result, 'test').command, /testPathPattern/);
   const bad = makeProject(t, {});
   configure(bad, { steps: { test: { command: 'npx jest', related: 'npx jest one.spec.ts' }, lint: { command: 'x', related: 'y {specs}' } } });
   const refused = checks.runChecks({ root: bad, outDir: outDirFor(t), run: fakeRunner() });
   assert.match(refused.errors.join(' '), /"related" needs a command string holding \{pattern\} or \{specs\}/);
   assert.match(refused.errors.join(' '), /"related" belongs to the test step only/);
+});
+
+// dpx's checks.json named `npm run test:dpx` and no `related`: every near pass ran the whole suite.
+test('a configured test entry without related runs its near specs through a derived command', (t) => {
+  const root = makeAngularWorkspace(t, { withCli: true });
+  configure(root, { steps: { test: { command: 'npm run test:app', files: '^projects/app/' } } });
+  const source = 'projects/app/src/items.service.ts';
+  const spec = 'projects/app/src/items.service.spec.ts';
+  fs.mkdirSync(path.join(root, 'projects', 'app', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(root, source), 'export const x = 1;\n');
+  fs.writeFileSync(path.join(root, spec), "import { x } from './items.service';\n");
+  commitAll(root, 'one');
+  const run = fakeRunner();
+  const near = checks.runChecks({ root, outDir: outDirFor(t), run, changedFiles: [source], tests: 'near' });
+  assert.deepStrictEqual(run.calls.map((c) => c.command), [`node node_modules/@angular/cli/bin/ng.js test app --test-path-pattern=${q('projects/app/src/items\\.service\\.spec\\.ts')} --watch=false`]);
+  assert.strictEqual(near.gate, 'partial');
+  const full = fakeRunner();
+  checks.runChecks({ root, outDir: outDirFor(t), run: full, changedFiles: [source] });
+  assert.deepStrictEqual(full.calls.map((c) => c.command), ['npm run test:app -- --watch=false'], 'the full pass runs the entry\'s own command');
+
+  configure(root, { steps: { test: { command: 'npx nx test app', files: '^projects/app/' } } });
+  const none = fakeRunner();
+  const unscoped = checks.runChecks({ root, outDir: outDirFor(t), run: none, changedFiles: [source], tests: 'near' });
+  assert.strictEqual(none.calls.length, 0, 'never the whole suite in a near pass');
+  const step = stepNamed(unscoped, 'test');
+  assert.strictEqual(step.status, 'skipped');
+  assert.strictEqual(step.unscoped, true);
+  assert.match(step.reason, /`npx nx test app` has no "related" command and none can be derived from it: --tests=near ran none of its specs/);
+  assert.strictEqual(unscoped.gate, 'partial');
+});
+
+test('derivedRelated reads a related command off a script, ng test or a jest or vitest call', (t) => {
+  const root = makeAngularWorkspace(t, { withCli: true });
+  const scripts = { 'test:c': 'jest --config c/jest.config.ts', 'test:v': 'vitest run', 'test:app': 'ng test app', 'test:nx': 'nx test x', 'test:two': 'jest a && jest b' };
+  const d = (command) => checks.derivedRelated(root, command, scripts);
+  assert.strictEqual(d('npm run test:c'), 'npm run test:c -- {pattern}');
+  assert.strictEqual(d('pnpm run test:v'), 'pnpm run test:v -- {specs}');
+  assert.strictEqual(d('npm run test:app'), 'node node_modules/@angular/cli/bin/ng.js test app --test-path-pattern={pattern}');
+  assert.strictEqual(d('npx ng test shared'), 'npx ng test shared --test-path-pattern={pattern}');
+  assert.strictEqual(typeof d('npx ng test legacy'), 'function', 'karma takes --include per spec');
+  assert.strictEqual(d('npx jest --config x/jest.config.ts'), 'npx jest --config x/jest.config.ts {pattern}');
+  assert.strictEqual(d('node node_modules/jest/bin/jest.js -c x.js'), 'node node_modules/jest/bin/jest.js -c x.js {pattern}');
+  assert.strictEqual(d('npx vitest run'), 'npx vitest run {specs}');
+  for (const command of ['npm run test:nx', 'npm run test:two', 'npm run test:missing', 'npx ng test nowhere', 'npx jest --findRelatedTests {files}', 'npm run test:c && echo', 'make test']) {
+    assert.strictEqual(d(command), null, command);
+  }
 });
 
 test('a test:<folder> script runs for its folder; a test script nobody can place is named, never guessed', (t) => {
@@ -1337,4 +1519,69 @@ test('the static step takes --changed-since as its base, answers --only, and ref
   configure(root, { steps: { static: 'yes' } });
   const bad = checks.runChecks({ root, outDir: outDirFor(t), run: fakeRunner(), changedFiles: [] });
   assert.match(bad.errors.join(' '), /step "static" takes true, false/);
+});
+
+// Exit 0 and not one test run (2026-11-30): three parts of a split task were called green on
+// "No tests found, exiting with code 0" while CI ran the suite on the same commits and failed.
+test('a test command that runs no test is no green gate: green-no-tests, with the line the runner printed as the reason', (t) => {
+  const root = makeProject(t, { build: 'ng build app' });
+  configure(root, { steps: { test: { command: 'npm run test:app', files: '^app/' }, build: { command: 'npm run build' } } });
+  const quiet = '\n> x@0.0.0 test:app\n> ng test app --watch=false\n\nNo tests found, exiting with code 0\n';
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run: fakeRunner({ test: { output: quiet } }), changedFiles: ['app/a.ts'] });
+  const step = stepNamed(result, 'test');
+  assert.deepStrictEqual([step.status, step.noTests, step.vacuous], ['passed', true, 'suite']);
+  assert.match(step.reason, /^the test command ran no test \("No tests found, exiting with code 0"\)/);
+  assert.strictEqual(result.gate, 'green-no-tests');
+  assert.match(result.warnings.join(' '), /A test command that runs no test proves nothing/);
+
+  // The same words in the output of a suite that did run tests are no empty run.
+  const ran = checks.runChecks({ root, outDir: outDirFor(t), changedFiles: ['app/a.ts'],
+    run: fakeRunner({ test: { output: 'No tests found related to files changed since last commit.\nTests:       3 passed, 3 total\n' } }) });
+  assert.deepStrictEqual([stepNamed(ran, 'test').vacuous, ran.gate], [undefined, 'green']);
+
+  // A script gate (no checks.json) runs the whole suite too.
+  const plain = makeProject(t, { test: 'vitest run', build: 'vite build' });
+  const none = checks.runChecks({ root: plain, outDir: outDirFor(t), run: fakeRunner({ test: { output: 'No test files found, exiting with code 0\n' } }) });
+  assert.deepStrictEqual([stepNamed(none, 'test').vacuous, none.gate], ['suite', 'green-no-tests']);
+
+  // A red run is red, whatever it says about the tests it did not find.
+  const red = checks.runChecks({ root: plain, outDir: outDirFor(t), run: fakeRunner({ test: { exitCode: 1, output: 'No tests found, exiting with code 1\n' } }) });
+  assert.deepStrictEqual([stepNamed(red, 'test').status, stepNamed(red, 'test').vacuous, red.gate], ['failed', undefined, 'red']);
+});
+
+test('a command over the files of the change may reach no test: `scoped`, and only when no line ran any', (t) => {
+  const root = makeProject(t, {});
+  configure(root, { steps: { test: [
+    { command: 'npx jest --config app/jest.config.ts --findRelatedTests {files}', files: '^app/.*\\.ts$' },
+    { command: 'npx jest --config lib/jest.config.ts --findRelatedTests {files}', files: '^lib/.*\\.ts$' },
+  ] } });
+  const answers = ['No tests found, exiting with code 0\n', 'Tests:       2 passed, 2 total\n'];
+  const mixed = (command, args, options) => ({ exitCode: 0, timedOut: false, output: options.step === 'test' ? answers.shift() : '' });
+  const some = checks.runChecks({ root, outDir: outDirFor(t), run: mixed, changedFiles: ['app/a.ts', 'lib/b.ts'] });
+  assert.deepStrictEqual([stepNamed(some, 'test').vacuous, some.gate], [undefined, 'green'], 'one project reached no test, the other ran its own');
+  const all = checks.runChecks({ root, outDir: outDirFor(t), changedFiles: ['app/a.ts', 'lib/b.ts'],
+    run: fakeRunner({ test: { output: 'No tests found, exiting with code 0\n' } }) });
+  assert.deepStrictEqual([stepNamed(all, 'test').vacuous, all.gate], ['scoped', 'green-no-tests']);
+});
+
+test('ranNoTests reads the line each runner prints; dotFolderOf names the folder that hides test files', () => {
+  assert.strictEqual(checks.ranNoTests('No tests found, exiting with code 0'), 'No tests found, exiting with code 0');
+  assert.strictEqual(checks.ranNoTests('TOTAL: Executed 0 of 0 SUCCESS (0.002 secs / 0 secs)'), 'Executed 0 of 0 SUCCESS (0.002 secs / 0 secs)');
+  assert.strictEqual(checks.ranNoTests('\n  0 passing (1ms)\n'), '0 passing (1ms)');
+  assert.strictEqual(checks.ranNoTests('# tests 0\n# pass 0\n'), '# tests 0');
+  assert.strictEqual(checks.ranNoTests('Executed 12 of 12 SUCCESS'), '');
+  assert.strictEqual(checks.ranNoTests(' Test Files  2 passed (2)\n      Tests  10 passed (10)\n'), '');
+  assert.strictEqual(checks.ranNoTests('  10 passing (2s)\n'), '');
+  assert.strictEqual(checks.ranNoTests(''), '');
+  assert.strictEqual(checks.dotFolderOf(path.join(path.sep, 'w', '.doh-parts', 't1-part-2')), '.doh-parts');
+  assert.strictEqual(checks.dotFolderOf(path.join(path.sep, 'w', 'doh-parts', 't1-part-2')), '');
+});
+
+test('the reason of an empty run names the dot-folder the checkout sits under', (t) => {
+  const holder = fs.realpathSync(tempDir(t, 'fpc-dot-'));
+  const root = path.join(holder, '.parts', 'p1');
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'x', scripts: { test: 'jest' } }));
+  const result = checks.runChecks({ root, outDir: outDirFor(t), run: fakeRunner({ test: { output: 'No tests found, exiting with code 0\n' } }) });
+  assert.match(stepNamed(result, 'test').reason, /this checkout sits under "\.parts", and jest and vitest match no test file below a folder whose name starts with a dot/);
 });

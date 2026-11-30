@@ -84,6 +84,33 @@ test('an import no part of the stack can satisfy is no leak but an unresolved im
   assert.deepStrictEqual(result.targets[0].unresolved, [{ importer: 'app/a.ts', specifier: './gone' }]);
 });
 
+// 2026-11-18 and 2026-11-25: "part-1 ma konflikty z masterem", found by the user after the run.
+test('the bottom of a stack is checked against its base: a conflict names its files, a clean merge says so', (t) => {
+  const { dir, git, commit } = repo(t);
+  commit({ 'app/shared.ts': 'export const a = 1;\n' }, 'base');
+  git('switch', '-q', '-c', 'part-1');
+  commit({ 'app/shared.ts': 'export const a = 2;\n', 'app/one.ts': 'export const one = 1;\n' }, 'part 1');
+  git('switch', '-q', '-c', 'part-2');
+  commit({ 'app/two.ts': 'export const two = 2;\n' }, 'part 2');
+  git('switch', '-q', 'main');
+  assert.deepStrictEqual(preflight.baseMerge(dir, { branch: 'part-1', base: 'main', refOf: (b) => b }), { branch: 'part-1', base: 'main', merges: true, files: [] });
+  commit({ 'app/shared.ts': 'export const a = 3;\n' }, 'main moved');
+  const runFile = path.join(dir, 'run.json');
+  fs.writeFileSync(runFile, JSON.stringify({
+    project: dir,
+    stacks: [['part-1', 'part-2']],
+    targets: [
+      { branch: 'part-1', landing: 'keep-base', pr: { base: 'main' }, stack: { parent: null, allAbove: ['part-2'] } },
+      { branch: 'part-2', landing: 'hold', pr: { base: 'part-1' }, stack: { parent: 'part-1', allAbove: [] } },
+    ],
+  }));
+  const result = preflight.preflightRun(runFile, { refOf: (b) => b });
+  assert.deepStrictEqual(result.bottoms, [{ branch: 'part-1', base: 'main', merges: false, files: ['app/shared.ts'] }]);
+  assert.deepStrictEqual(result.baseConflicts, ['part-1']);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(runFile, 'utf8')).targets[0].baseMerge, { base: 'main', merges: false, files: ['app/shared.ts'] });
+  assert.strictEqual(preflight.baseMerge(dir, { branch: 'part-1', base: 'nope', refOf: (b) => b }).merges, null, 'no answer is no verdict');
+});
+
 test('the run file gains each target\'s leaks, and the CLI refuses a flag it does not know', (t) => {
   const { dir, git, commit } = repo(t);
   commit({ 'app/base.ts': 'export const base = 1;\n' }, 'base');

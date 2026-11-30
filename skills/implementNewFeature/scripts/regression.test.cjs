@@ -37,7 +37,7 @@ function suite(t, { plan = PLAN, mocks = false } = {}) {
 }
 
 // Every seam of the script: the gate, git, the process record, the preflight, the port.
-function seams({ steps = {}, mocksInTree = [], dirty = [''], applyFails = false, backendDown = false, server = ['READY 4400'] } = {}) {
+function seams({ steps = {}, mocksInTree = [], dirty = [''], applyFails = false, backendDown = false, server = ['READY 4400'], staged = true } = {}) {
   const calls = { checks: [], git: [], start: [], cleanup: 0 };
   const grep = [...mocksInTree];
   const diffs = [...dirty];
@@ -52,6 +52,8 @@ function seams({ steps = {}, mocksInTree = [], dirty = [''], applyFails = false,
     git: (args) => {
       calls.git.push(args.join(' '));
       if (args[0] === 'grep') return { status: 0, stdout: (grep.length > 1 ? grep.shift() : grep[0] || ''), out: '' };
+      // `git diff --cached --quiet` exits 1 when something is staged.
+      if (args[0] === 'diff' && args.includes('--cached')) return { status: staged ? 1 : 0, stdout: '', out: '' };
       if (args[0] === 'diff') return { status: 0, stdout: (diffs.length > 1 ? diffs.shift() : diffs[0]), out: '' };
       if (args[0] === 'apply' && !args.includes('-R') && applyFails) return { status: 1, stdout: '', out: 'error: patch failed: src/app.config.ts:12\n' };
       if (args[0] === 'merge-base') return { status: 0, stdout: 'abc123\n', out: '' };
@@ -219,4 +221,50 @@ test('parseArgs names its parts and refuses a path where a spec name belongs', (
   assert.throws(() => parseArgs(['--root=/w', '--task-dir=/s', '--only=unit,lint']), /--only takes unit, e2e, precommit \(not lint\)/);
   assert.throws(() => parseArgs(['--root=/w', '--task-dir=/s', '--spec=../x.spec.cjs']), /bare spec file names/);
   assert.throws(() => parseArgs(['--task-dir=/s']), /--root is required/);
+});
+
+// A split task has every change committed in its parts: the hook would see no staged file and
+// exit 0 ("lint-staged could not find any staged files"), which is no pass.
+test('a pre-commit gate with nothing staged is skipped and said so, never passed', async (t) => {
+  const s = seams({ staged: false });
+  const out = await regression(args(suite(t), { only: ['precommit'] }), s);
+  assert.match(out.lines[0], /^PRECOMMIT_SKIPPED nothing is staged, so the pre-commit gate had no file to check/);
+  assert.deepStrictEqual(out.skipped, ['precommit']);
+  assert.deepStrictEqual(s.calls.checks, [], 'the hook is not run on nothing');
+});
+
+// A suite that timed out twice (the gate re-runs it once) proves nothing about the code: a
+// `*_FAILED` line sent fix agents after failures nobody had seen.
+test('a suite that timed out is its own line and BLOCKED, never a red line for a fix agent', async (t) => {
+  const slow = (step) => ({ status: 'failed', timedOut: true, reason: 'the command timed out after 2400000ms', logPath: `/x/checks/${step}.log`, errorsPath: `/x/checks/${step}.errors.log` });
+  const unit = await regression(args(suite(t)), seams({ steps: { test: slow('test') } }));
+  assert.deepStrictEqual(unit.lines, ['UNIT_TIMEOUT /x/checks/test.errors.log (the command timed out after 2400000ms)', 'E2E_PASSED', 'PRECOMMIT_PASSED', 'REGRESSION_BLOCKED']);
+  const e2e = await regression(args(suite(t)), seams({ steps: { e2e: slow('e2e') } }));
+  assert.deepStrictEqual(e2e.lines, ['UNIT_PASSED', 'E2E_TIMEOUT /x/checks/e2e.errors.log (the command timed out after 2400000ms)', 'REGRESSION_BLOCKED']);
+  const pre = await regression(args(suite(t), { only: ['precommit'] }), seams({ steps: { precommit: slow('precommit') } }));
+  assert.deepStrictEqual([pre.lines[0].split(' ')[0], pre.verdict], ['PRECOMMIT_TIMEOUT', 'REGRESSION_BLOCKED']);
+  // The lint daemon that did not start, twice, is no lint error of the code either.
+  const daemon = await regression(args(suite(t), { only: ['precommit'] }), seams({ steps: { precommit: { status: 'failed', lintDaemon: true, errorsPath: '/x/p.errors.log', reason: 'eslint_d\'s daemon did not start in time' } } }));
+  assert.deepStrictEqual(daemon.lines, ['PRECOMMIT_TIMEOUT /x/p.errors.log (eslint_d\'s daemon did not start in time)', 'REGRESSION_BLOCKED']);
+  // A red line next to a timeout is still red.
+  const mixed = await regression(args(suite(t)), seams({ steps: { test: slow('test'), precommit: { status: 'failed', errorsPath: '/x/p.errors.log' } } }));
+  assert.strictEqual(mixed.verdict, 'REGRESSION_RED');
+});
+
+// 2026-11-27: the user said the /version backend would not answer and to go on; five hours later
+// the regression blocked on it, and the plan was edited by hand.
+test('a backend the user said will not answer blocks nothing: the preflight is told the run and the project', async (t) => {
+  const dir = suite(t, { plan: { ...PLAN, backends: ['http://localhost:3000/', 'http://172.20.2.104:8096/version'] } });
+  let asked = null;
+  const s = { ...seams(), preflight: async (o) => { asked = o; return []; } };
+  await regression(args(dir, { project: '/main' }), s);
+  assert.deepStrictEqual([asked.taskDir, asked.project, asked.urls.length], [dir, '/main', 2]);
+  // The real preflight, with the URL recorded for this run.
+  const { recordDown } = require('./environment.cjs');
+  const { preflight } = require('./e2e-preflight.cjs');
+  recordDown({ taskDir: dir, url: 'http://172.20.2.104:8096', why: '/version will not answer, go on' });
+  const notes = [];
+  const problems = await preflight({ root: dir, project: dir, taskDir: dir, port: 0, urls: asked.urls, fix: false, notes },
+    { missing: () => [], reachable: async (url) => (url.includes('8096') ? 'ETIMEDOUT' : null) });
+  assert.deepStrictEqual([problems, notes], [[], ['KNOWN_DOWN http://172.20.2.104:8096/version (/version will not answer, go on)']]);
 });

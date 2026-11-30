@@ -1,7 +1,8 @@
 ## Step 2 — Feature Refinement (interactive, proxy Q&A)
 
 1. POST `{"taskId":"T","step":2,"status":"in_progress","activeStep":2,"progress":5,"currentOperation":"Refinement in progress"}`.
-2. Spawn the refinement agent from `references/refinement-agent.md`, per "Spawning a sub-agent".
+2. Spawn the refinement agent from `references/refinement-agent.md`, per "Spawning a sub-agent"
+   (`doh:pipeline-worker`).
 3. Route this task's answers and its agent's final JSON:
    - `{"type":"question","id","text","options"?}` → POST `{"taskId":"T","question":{...}}`, wait for
      T's `kind=="answer"`. The server has already taken the question down and logged the answer

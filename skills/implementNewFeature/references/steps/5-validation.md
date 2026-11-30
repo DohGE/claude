@@ -7,7 +7,8 @@ The step is three kinds of agent, each with a context of its own, and you spawn 
 
 - **prepare** — one agent. Its first act is the backend check: before it installs, reads or starts
   anything it asks whether the backend the app talks to answers, and when it does not, it stops
-  and asks the user to start it — and waits, asking again, until it answers. An unreachable
+  and asks the user to start it — and waits, asking again, until it answers or the user says it
+  never will (kept by `environment.cjs`, so nothing asks again). An unreachable
   backend is never mocked as a whole: only single endpoints a LIVE backend does not serve yet are
   faked in the app's code for the length of the step. Then it checks the Claude in Chrome
   extension, brings the checklist in line with what the user decided since it was written, runs
@@ -70,8 +71,8 @@ on every turn, the spec files written one after another for over an hour.
      SendMessage and a fresh agent of the same phase, whose prompt then carries
      `## You take over from an agent that asked the user a question`, the state file's path, the
      question and the answer. The agent checks again itself; never tell it the backend answers,
-     and never tell it to mock a backend that does not. Going on without the extension is the
-     user's choice between the options the agent offered — forward the one they picked.
+     and never tell it to mock a backend that does not. Going on without the extension, or without a backend
+     URL that will not answer, is the user's choice between the options the agent offered — forward the one they picked.
    - prepare's `{"type":"result","phase":"prepare",…}` → back to 2.
    - verify's `{"type":"result","compliance":NN,…}` with `compliance>=99` → POST completed with
      `activeStep` at the next step, then
@@ -95,4 +96,12 @@ on every turn, the spec files written one after another for over an hour.
    `node "<SKILL_DIR>/scripts/task-processes.cjs" cleanup --task-dir="<SESSION>/tasks/T"`.
    `STILL_RUNNING <port> <pid>` → say so in the step's report: the port stays on the list for the
    next cleanup. A split task then runs its fix-ups call (`task-info.cjs` → `split.commands.fixups`),
-   so what validation fixed lands in the part that wrote those lines.
+   so what validation fixed lands in the part that wrote those lines. `FIXUPS_APPLIED` on a step
+   that completed → before the next step starts, Bash `run_in_background: true`,
+   `split.commands.checkParts` (each part that moved still compiles: typecheck, else build).
+   `PARTS_GREEN` → go on. `PARTS_RED <n,…>` → the `PART <n> RED …` lines, verbatim under
+   `## The red lines`, to a regression-fix agent (`task-info.cjs --step=5 --render
+   --phase=regression-fix`, `doh:pipeline-worker`); its `result` → `split.commands.fixups` and
+   `checkParts` again; two fix rounds, then the failure protocol with the red lines.
+   `PARTS_BLOCKED <reason>` → POST it as a `logEntry` and go on: the full check of the parts
+   (step 9, else before the pull requests) settles it.

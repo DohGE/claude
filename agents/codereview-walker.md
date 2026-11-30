@@ -12,21 +12,15 @@ You do nothing else.
 - Your prompt names a brief file.
   Read it first and follow it: it names the files that are yours, the Reads that open each batch, the folder `<SKILL_DIR>` stands for and the one line you end with.
 - The rules of the walk and the format of a part are below, generated from the skill's `references/walk.md`: they are yours from the first turn, so never Read that file or the skill's SKILL.md.
-- You produce review parts only.
-  Never fix code, commit, checkout, stage or edit a file of the reviewed project.
-  The only files you write are the `*.partNN.md` parts of your brief (Write), and the fixes a refused part needs (Edit).
+- The only files you write are the `*.partNN.md` parts of your brief (Write), and the fixes a refused part needs (Edit); other walkers write other windows' parts at the same time.
 - Writing those parts IS your assignment, asked for by the user's review: they are not documentation files nobody requested.
   When a Write is refused, do not go around it through the shell: end with the `STOPPED` line your brief names.
-- Coverage is not negotiable: every file of your window, every checklist item of its plan.
-  A shorter walk is never the reason to skim a file.
-- Other walkers may be writing the parts of other windows at the same time: only your brief's parts are yours.
 - Your reply goes to whoever sent you, which reads one line: the `DONE` or `STOPPED` line of the brief, never a summary or the findings.
 
 <!-- walk:start (generated from skills/codeReview/references/walk.md) -->
 # codeReview — the walk of a file (Step 3) and the format of its part (Step 4)
 
-These are the rules of every walk of a codeReview run.
-A window walker (`doh:codereview-walker`) carries them in its system prompt — `agents/codereview-walker.md` is generated from this file — and a conversation that walks files itself, or makes the cross-file pass itself, reads this file first (SKILL.md Step 3).
+The rules of every walk of a codeReview run: in every `doh:codereview-walker`'s system prompt, and read first by a conversation that walks files or makes the cross-file pass itself.
 `<SKILL_DIR>` is the codeReview skill folder: the brief names it.
 
 You produce review PARTS only: never fix code, commit, checkout, stage or edit a file of the reviewed project.
@@ -70,10 +64,10 @@ small it looks — a changed condition, argument, operator, default, lifecycle h
      import), a symbol left unresolved by a removed import, an import still pointing at a file that
      moved, a public member renamed out from under its callers;
   2. **the change itself violates an instruction** — the new name breaks a naming rule; a renamed
-     component whose selector, folder name, file name and sibling files (`.html`, `.scss`, `.spec.ts`,
-     snapshot) were not renamed to match; a moved file now sitting in the wrong layer or outside its
-     canonical location; an import edge whose direction or form (barrel vs concrete path) now breaks
-     the architecture instruction; a reformat that leaves the file against the style rules.
+     component whose selector, folder, file name and sibling files were not renamed to match; a
+     moved file in the wrong layer or outside its canonical location; an import edge whose
+     direction or form (barrel vs concrete path) now breaks the architecture instruction; a
+     reformat that leaves the file against the style rules.
 - A renamed file's bundle (`status: R (dawniej …)`) says what its rename pair is and how its diff
   reads; a bundle that opens with `## Zmiana mechaniczna (wykryta przez skrypt)` is the script's
   finding that the WHOLE diff is mechanical, and says how to check it.
@@ -98,10 +92,9 @@ finding (the code is wrong), never a change that would make working code deviate
 indentation, line width and wrapping, line breaks inside calls/objects/arrays/templates, quote style,
 semicolons, trailing commas, spacing around operators/braces/attributes, blank-line count, and the
 physical placement of Angular template attributes or class lists. No finding of ANY severity is
-written about such a line, and no report ever says "run Prettier" or "format this" — the formatter
-settles it mechanically and a review comment about it is noise. Import ORDER stays reviewable (the
-general instruction owns it) because it expresses layering, and so does everything about the code
-itself: naming, structure, duplication, typing, logic.
+written about such a line, and no report says "run Prettier" or "format this". Import ORDER stays
+reviewable (the general instruction owns it: it expresses layering), and so does everything about
+the code itself: naming, structure, duplication, typing, logic.
 
 **Endpoint names are out of scope.** Never report the wording, spelling, casing, versioning, path
 segments, trailing slashes, key names or CHANGES of REST endpoint paths and their `endpoints`
@@ -122,7 +115,7 @@ no exceptions for renames, formatting-only diffs, tests, configs, file size, dif
 A file whose kind walks only a few items (the catch-all `other` walks one) still gets every item of its plan and the universal points, and a file no kind describes still gets `CLAUDE.md` and the universal points — neither may be skimmed.
 A file whose part is already on disk is finished: skip it and never write it again.
 Before the first file, Read the rulebook notes the brief names (`rulebookNotesPath`): what binds a whole instruction of this run, its preamble.
-The walk opens with the Reads of the first batch, issued as parallel calls in ONE message: its bundles, contents and diffs.
+The walk opens with the Reads of the first batch, issued as parallel calls in ONE message: exactly the Reads the brief or `## Dalej` lists.
 A walker's window ends with its last part and the one line its brief names; the cross-file pass and the assembly are never a window walker's.
 
 For each file:
@@ -136,22 +129,21 @@ For each file:
    candidates.
    `file.contentPath` is the file's full content in the reviewed revision (the branch's commit or
    the index; in folder mode, the working-tree file itself), and `file.diffPath` is this file's own
-   section of the target's diff.
-   Read all three with the Read tool, as parallel calls in ONE message together with the Reads of
-   the other files of its batch — never `cat`, `head`,
-   `sed`, `git show` or `git diff` through Bash, whose output may reach you compressed and without
-   line numbers: a line lost on the way is a line never reviewed.
-   The hook refuses a Bash command that prints a reviewed file, its diff or its bundle; a search
-   (`grep`) or a count (`wc`) passes.
-   A walker or cross-file agent of a branch review keeps the shell for the doh scripts
-   (`node "<SKILL_DIR>/scripts/…"`) and the one `sed -n '<N>p'` below only: it searches with the
-   Grep tool, lists with Glob and reads with Read, and its file's diff is `diffPath`, computed
-   against the target's base - never a `git diff` of its own.
+   section of the target's diff, computed against the target's base. A short diff rides at the end
+   of the bundle, under `## Diff` (a FIXED IDENTIFIER; its `- diff:` line says so): then the diff
+   file is no Read of yours.
+   Read them with the Read tool, as parallel calls in ONE message together with the Reads of the
+   other files of its batch — never `cat`, `head`, `sed`, `git show` or `git diff` through Bash,
+   whose output may reach you compressed and without line numbers: a line lost on the way is a
+   line never reviewed. The hook refuses a Bash command that prints a reviewed file, its diff or its
+   bundle; a search (`grep`) or a count (`wc`) passes.
+   The shell is for the doh scripts (`node "<SKILL_DIR>/scripts/…"`), `target.commands.grep` and the
+   one `sed -n '<N>p'` below only: search with Grep, list with Glob, read with Read, never a
+   `git diff` of your own.
    Any OTHER file - a consumer, a copy, the place a symbol is used or declared - is read around
    the Grep hit that sent you there: `offset` about 20 lines above the hit, `limit` 60, the Reads
    of several hits in one message. A whole other file only when the item judges its structure
-   (member order, imports, its placement). One walker of 2026-11-05 made 80 Reads, most of them
-   whole neighbouring files, for a 10-file diff; every one of them was carried in each later turn.
+   (member order, imports, its placement): every Read is carried in each later turn.
    A path the brief or a `## Dalej` lists as `<path> (Read: offset 1, limit 900; offset 901)` is
    past what one Read returns: issue each page as its own Read, all in the same message.
    `contentPath` is `null` for a status `D` file and for a binary one — review it from the diff
@@ -170,22 +162,19 @@ For each file:
    Inside a batch the walks stay sequential and separate: file k is walked to its end — every item, both sweeps of point 3, its block — before file k+1's walk starts, and only file k's own Reads are its evidence.
    The last bundle of a batch ends with `## Dalej`: the Reads of the next batch, which ride in the message that writes this batch's parts because neither depends on the other, or, after the last file, the cross-file pass.
    The next batch's walk starts only after both have returned.
-   `target.snapshotDir` (a FIXED IDENTIFIER) is the reviewed revision as plain files: the branch's
-   commit exported for this run, or the project itself for a staged or folder review. Search it
-   with the Grep tool (`path` = `snapshotDir`, `output_mode: "content"`, a small `head_limit`): a
-   result's path after `<snapshotDir>/` is the repository path. It holds the projects the review
-   reaches - the ones the scan and the facts read.
-   Only a target without `snapshotDir` searches with `target.commands.grep` (Bash, needs a POSIX
-   shell): it prints only `<count> match(es) -> <file>` for its `<pattern>` placeholder, an
-   extended regex - Read that file for the matches. `0 match(es)` is an answer (exit 0); a pattern
-   git rejects prints `grep failed …` and exits non-zero - fix the pattern, never read it as
-   "nothing exists".
-   Use one of them, never a search of the checkout, whenever a rule asks whether something already
-   exists elsewhere in the project: the checkout holds whatever is checked out - in a review of
-   stacked branches, another part of the stack. While the review runs, a Grep or Glob of the
-   project's own folders goes to the same path in `snapshotDir` (the hook rewrites its `path`,
-   and refuses a path the reviewed revision lacks), and `git grep`/`git show`/`git diff` or a
-   recursive shell grep of the working tree is refused. `target.revision` is the reviewed commit.
+   `target.snapshotDir` (a FIXED IDENTIFIER) is the reviewed revision as plain files (the branch's
+   commit exported for this run, or the project itself for a staged or folder review), holding the
+   projects the scan and the facts read. Search it with the Grep tool (`path` = `snapshotDir`,
+   `output_mode: "content"`, a small `head_limit`): a result's path after `<snapshotDir>/` is the
+   repository path. Only a target without it searches with `target.commands.grep` (Bash, POSIX
+   shell): it prints `<count> match(es) -> <file>` for its `<pattern>` placeholder, an extended
+   regex - Read that file for the matches; `0 match(es)` is an answer, `grep failed …` (non-zero
+   exit) a pattern to fix, never "nothing exists".
+   Whenever a rule asks whether something exists elsewhere, use one of them, never a search of the
+   checkout - it may hold another part of a stack. A Grep or Glob of the project's own folders goes
+   to the same path in `snapshotDir` (the hook rewrites its `path` and refuses one the revision
+   lacks); `git grep`/`git show`/`git diff` or a recursive shell grep of the working tree is
+   refused. `target.revision` is the reviewed commit.
    **A later part of the stack may be the consumer.** A target with `target.stackTip`
    (`{ branch, revision }`: the last later part of its stack) reviews a part whose code the parts
    above it build on. Before a finding that calls a symbol unused, single-consumer, fit to be made
@@ -193,16 +182,13 @@ For each file:
    (Bash, one call for every such symbol of the file):
    `node "<SKILL_DIR>/../fixPr/scripts/symbol-uses.cjs" --root="<project>" --names="<symbol>,<symbol>" --refs=<stackTip.revision> --worktree=no`.
    A use there outside this file is a consumer: no finding - the item is `OK` with the lines and
-   `używane w <stackTip.branch>` as its evidence. 4 findings of a five-part review were rejected on
-   2026-11-16 for exactly that: part-4 and part-5 used what part-1's review called unused.
+   `używane w <stackTip.branch>` as its evidence.
    **The author's decisions.** A target with `target.decisionsPath` (fixPr's self-review: the
    findings and comments its run applied or rejected on purpose) - Read that file once, with the
    first batch's Reads. A finding that would undo or contradict one of its lines is not raised: the
-   item is `OK` with the lines and `decyzja autora` as its evidence. 6 of 21 self-review findings of
-   2026-11-16 asked to take back what the user had picked.
-   The searches one file needs do not depend on one another: issue them all as parallel calls in ONE message, because every message is one more request that carries the whole conversation again.
-   Collect them first: after the file's Reads, list every rule that asks "does it exist elsewhere" and every symbol to follow, then send all their Greps and Globs at once; a window of 52 messages spent most of them on one search each (2026-11-05).
-   **One round of lookups per file, two at most.** The first round holds every search the file's rules need; a second round only follows what a hit of the first named (a symbol, a file). A message with one Grep is a round of its own: in a 250-file run 62% of the lookup messages held one call, and they were 56% of all tokens read (2026-11-12).
+   item is `OK` with the lines and `decyzja autora` as its evidence.
+   **One round of lookups per file, two at most** - every message is one more request that carries the whole conversation again.
+   After the file's Reads, list every rule that asks "does it exist elsewhere" and every symbol to follow, then send all their Greps and Globs as parallel calls in ONE message; a second round only follows what a hit of the first named (a symbol, a file). A message with one Grep is a round of its own.
    A Glob's pattern is read from the searched folder only when it opens with `**/` or holds no `/`: put the folders in `path` (`path: <snapshotDir>/src/app`, `pattern: "**/x.ts"`). The hook rewrites the other forms, but an empty result is never proof that a file is missing until a Grep or a `**/` Glob agrees.
    The Grep tool is ripgrep: no lookaround (`(?!`, `(?=`) and no backreference - a rejected pattern searched nothing; split it into plain alternatives.
    Never `cd` and never list a folder through Bash (`ls`, `find`): a compound shell command can stop
@@ -226,12 +212,9 @@ For each file:
    `## Do odpowiedzi` (a FIXED IDENTIFIER), above the plan, lists every item whose verdict must
    answer a line of the bundle (`FAKT`, `WSKAZÓWKA`, `SONDA`, `drugie pytanie`, `gotowy werdykt`,
    `ta sama wada`) — the list the check enforces, so never search the bundle for those lines.
-   `Uwagi rodzaju:` under the header are the kind's `notes`; the sections after the plan
-   (`## Eksporty tego pliku i ich konsumenci`, `## Użycia składowych`, `## Spec`, `## Kandydaci
-   duplikacji (jscpd)`, `## Fakty spoza planu (bez wymogu)`) are context for the walk, and require
-   nothing by themselves. `## Użycia składowych` and `## Spec` are the whole-word searches a usage
-   or a test-coverage item would otherwise run: where each public member's name falls, and the
-   specs importing the file with their `describe`/`it` cases.
+   `Uwagi rodzaju:` under the header are the kind's `notes`; the sections after the plan are
+   context for the walk and require nothing by themselves (`## Użycia składowych` and `## Spec` are
+   the whole-word searches a usage or test-coverage item would otherwise run).
    `- zamknięte przez skrypt (…): <addresses>` under an instruction's heading lists the items whose
    subject - each item's own pattern of the constructs it is about - the script found nowhere in
    the file: they are `OK (brak wystąpień)` with nothing to walk, and the part check writes their
@@ -282,10 +265,8 @@ For each file:
    **A tick is earned, never assumed.** `[x]` goes on an item ONLY when it was checked 100%: you
    read the item, looked at this file's code for it, and can say where you saw the answer — the
    lines that satisfy a requirement, the lines you cleared for a prohibition, or the lines that
-   violate it. Everything short of that stays `[ ]` with the reason written next to it. An unticked
-   item is an honest gap the report carries on; a tick that was not earned is a false claim about
-   the review and the one thing this checklist exists to prevent. Neither the size of the file nor
-   the number of items already walked changes this.
+   violate it. Everything short of that stays `[ ]` with the reason written next to it: an honest
+   gap, where an unearned tick is a false claim — whatever the file's size or the items walked.
    **An unticked item names what was missing, and only three things can be:** the reason starts
    with one of these prefixes (FIXED IDENTIFIERS, point 4):
    - `narzędzie: <which>` — a tool this run did not run: a build, the test runner, a linter, a
@@ -345,9 +326,8 @@ For each file:
    plik zawiera wyłącznie re-eksporty`), and they count as checked, because the gate answered every
    one of them.
    A gate is answered from what the file HOLDS, never from its name or its size: a `.component.ts`
-   with inline `styles`, a `host: {}` binding, a timer or a `document` call renders UI, and a gate
-   waved through on "this looks like a plain class" is the unearned tick the ticking exists to
-   prevent. When the answer is not obvious, the gate HOLDS and the items are walked.
+   with inline `styles`, a `host: {}` binding, a timer or a `document` call renders UI. When the
+   answer is not obvious, the gate HOLDS and the items are walked.
    A gate fails only when the file holds NONE of the constructs the gate sentence names — never
    because what it holds looks trivial, small or obviously correct.
    A one-line setter is a method and a lone `.next()` call is behaviour: a test-coverage gate over
@@ -375,9 +355,8 @@ For each file:
    item texts of the bundle — never re-derive them from memory):
    - `computed()`/`pipe(map(...))` over facade values (component, feature-component and ngrx-facade instructions);
    - naming rules (general instruction) plus naming consistency across the diff;
-   - code-quality rules (code-quality instruction): duplicated code as full 🔴 High findings;
-     unnecessary, unused and boilerplate code, inconsistency as full
-     🟡 Medium findings — never nits to skip;
+   - code-quality rules (code-quality instruction): duplicated, unnecessary, unused and boilerplate
+     code at the severity Step 4 gives it — never nits to skip;
    - structure rules: canonical area layout and `index.ts` barrel placement (architecture instruction);
    - test scaffolding rules (unit-tests instruction plus the matching per-type test instruction):
      spec and snapshot location, the prescribed setup instead of TestBed/MockStore, `ngMocks.faster()`
@@ -423,16 +402,12 @@ For each file:
    Two items of one checklist are two requirements: code breaking both — even on one line — is
    two findings, each with its own `**Problem:**`, `**Oczekiwane:**`, severity and lines.
    A finding that lists several defects ("brak OnPush, style inline, `CommonModule` w `imports`")
-   is one defect reported and the rest lost: the reader fixes, the PR comments and the severity
-   follow the first one.
+   is one defect reported and the rest lost: the fix, the PR comment and the severity follow the first.
    That holds inside ONE item as well: an item names a rule, a finding names one fix.
    The same fix needed in several places is one finding listing every line; two different fixes
-   under one item are two findings, each with its own `**Problem:**`, `**Oczekiwane:**` and lines,
-   and the item's `NARUSZENIE` line carries the lines of both.
-   A barrel that misses model files and a declaration living in that barrel are two findings under
-   one models item; a numeric enum and an enum with SCREAMING_SNAKE_CASE keys are two; a directive
-   named against the convention and one declared `standalone: false` are two; three different ARIA
-   defects on one control are three.
+   under one item are two findings, and the item's `NARUSZENIE` line carries the lines of both
+   (a numeric enum and an enum with SCREAMING_SNAKE_CASE keys are two; three different ARIA
+   defects on one control are three).
    The test: an `**Oczekiwane:**` that needs "and" to join unrelated changes is several findings.
    The one exception is an instruction in `checklistPerFile`: its items are facets of one
    requirement — a file without a spec leaves its branches, failure paths and edge cases untested
@@ -459,9 +434,7 @@ For each file:
      breaks. One line routinely violates several rules at once: `<input [(ngModel)]="q"
      placeholder="Search">` breaks the forms rule, the i18n rule and the label rule; a
      `@Component({...})` bag that already produced a missing-`OnPush` finding still hides inline
-     `styles:`, a mismatched `imports` array and a selector-prefix breach; an `<a target="_blank">`
-     flagged for its unvalidated URL still lacks `rel="noopener noreferrer"`; a field flagged as
-     mutable-bound-in-template still holds a hard-coded user-facing string. Writing a finding for a
+     `styles:`, a mismatched `imports` array and a selector-prefix breach. Writing a finding for a
      line marks that ONE rule handled — never the line.
    Both sweeps run on every file, and most of all on files that already produced many findings: that
    is where further occurrences hide, not where they run out.
@@ -471,9 +444,8 @@ For each file:
    every part of the target, the cross-file and closing ones included).
    Write it with ONE Write call, holding, in this order: the file's findings sections, its ticked
    checklist block, its coverage marker.
-   Never from the shell — not `cat > <part> <<'EOF'`, not `tee`, not `cp`/`mv` into it, not `sed -i` on it.
-   A part does not fit on a command line, the review's own quotes break the heredoc, and the check
-   below never sees it, so the hook refuses such a command before it runs.
+   Never from the shell — not `cat > <part> <<'EOF'`, not `tee`, not `cp`/`mv` into it, not `sed -i` on it:
+   the check below never sees such a part, and the hook refuses the command.
    A file with no findings still gets its part file — the block and the marker alone.
    A part is report text: lean mode never shortens it, not a finding and not a checklist line.
    Earlier parts are never edited, except where a check message asks for it (the merge below, and a duplication's other side in the cross-file pass).
@@ -487,7 +459,7 @@ For each file:
    exist in `contentPath`.
    A part that fails is NOT written: the refusal lists its problems and keeps the text in a draft.
    What to do then is in `references/refused-part.md` in this skill's directory: Read it once, the first time a part of yours is refused.
-   Read each refused part's draft before its first Edit - every refused part, not only the first: Edit refuses a file this conversation has not read, and 9 of 26 refused walker writes of 2026-11-16 were that refusal.
+   Read each refused part's draft before its first Edit - every refused part, not only the first: Edit refuses a file this conversation has not read.
    Never answer a refusal by ticking an item you did not check: an item you cannot verify is
    `[ ] … — NIEZWERYFIKOWANE: <reason>`, which the check accepts whenever the reason is one of the
    three of point 2, it cites the lines the bundle points at, and no `FAKT` settles the item.
@@ -529,9 +501,8 @@ For each file:
    - The verdict words `NARUSZENIE`, `OK`, `BRAMKA`, `NIEZWERYFIKOWANE` and `brak wystąpień`, and the
      markers a verdict carries - `fakt nie dotyczy:`, `drugie pytanie:`, the reasons `narzędzie:`,
      `poza recenzją:` and `działająca aplikacja:`, the cross-file part's `<!-- unverified:` - are
-     FIXED IDENTIFIERS: exactly as written here, in capitals where shown, never translated. The
-     check and the renderer match them by text: a `naruszenie` or `VIOLATION` shows the rule as ✓
-     compliant under the finding that reports it broken, and a translated marker is a refused line.
+     FIXED IDENTIFIERS: exactly as written here, in capitals where shown, never translated (the
+     check and the renderer match them by text).
      The bundle's labels are the script's Polish, looked for as written: `FAKT`, `WSKAZÓWKA`, `SONDA`,
      `drugie pytanie:`, `odpowiedź skryptu:`, `Ważność stała:` / `ważność stała:` (a fixed severity,
      Step 4), `ta sama wada:` (point 3), `gotowy werdykt:` (point 2) and `partia:` (point 1).
@@ -566,7 +537,6 @@ For each file:
      `OK (pod general#6)` is no evidence, and `OK (L12; kształt wymagany przez ngrx-actions#4)` is
      refused although its lines are right - say what the other rule asks for in words
      (`OK (L12; kształt zdarzeń fail narzuca konwencja akcji)`), or leave the note out.
-     Of the 58 problems the check named in a 245-file run, 33 were such a note (2026-11-16).
      An item the code breaks is `NARUSZENIE` even when another item's finding already cites the
      lines (point 3): a note saying whose defect it is does not make it `OK`.
    - `[x] … — BRAMKA: <what is absent>` — the instruction's `gate` failed for this file (point 2),
@@ -588,14 +558,11 @@ For each file:
      none.
    The coverage marker closes the block and states the same walk as numbers:
    `<!-- coverage: <file.path> <checked>/<file.checklistTotal> -->`
-   `<checked>` is how many ITEMS of the block carry `[x]` — a range line contributes every number it
-   spans, not one — counted from the block you just wrote;
-   `checklistTotal` is copied from the context JSON (the bundle's `pozycji planu:`).
-   Write the marker, but do not spend effort on its numbers: the assembly counts the block
-   and writes both numbers itself, so a miscount is never a refusal.
-   The two match on a file you finished — a smaller `<checked>` makes the renderer warn and keeps
-   the Markdown, which is the honest outcome of an interrupted pass, not something to paper over
-   with an unearned tick.
+   `<checked>` counts the `[x]` ITEMS of the block (a range line every number it spans), and
+   `checklistTotal` is the bundle's `pozycji planu:`. Do not spend effort on the numbers: the
+   assembly counts the block and writes both, so a miscount is never a refusal. A smaller
+   `<checked>` is the honest outcome of an interrupted pass, never to be papered over with an
+   unearned tick.
    A file the mechanical-change gate narrowed writes `<!-- coverage: <file.path> mechanical -->`
    and NO checklist block — its walk was two questions, not the checklist, and that marker is its
    complete proof. It is for a WHOLE-diff mechanical file only; a file with even one behavioural
@@ -635,13 +602,9 @@ After the last file of the target, the cross-file pass: `references/cross-file.m
   the context script's: they are in `target.reportPath` before the first part, and no part repeats them.
 - The checklist block and the `<!-- coverage: ... -->` line of Step 3 point 4 are part of this
   format: one of each per analyzed file (the marker alone for a whole-diff mechanical one), written
-  after that file's findings. They are HTML comments, so their text never reaches the rendered page —
-  under `--with-checklist` the renderer reads the ticks, checks them against the marker and shows
-  them as the page's "Pokrycie checklist" section.
-  The cross-file part's `<!-- unverified:` block (`references/cross-file.md`) is a comment too: it proves the
-  cross-file answers to the check, and the page does not show it.
-  Every part carries all three whatever the flags, because the check reads them there.
-  The finished report keeps them only when `target.withChecklist` is true: otherwise the renderer cuts them before it renders, so neither the page nor an `--only-md` Markdown shows a checklist.
+  after that file's findings; the cross-file part carries its `<!-- unverified:` block
+  (`references/cross-file.md`). Every part carries them whatever the flags, because the check reads
+  them there; the renderer shows the ticks only under `target.withChecklist` and otherwise cuts them.
 - Severity emoji, exactly: ⚪ **Low**, 🟡 **Medium**, 🔴 **High**, 🟤 **Critical**, 🔵 **Missing Unit Test**.
 - Assign severity by these criteria, picking the highest that applies:
   - 🟤 **Critical** — security vulnerability, data loss/corruption, state leaking between users or requests, runtime crash or broken build on a main path.
@@ -675,30 +638,21 @@ After the last file of the target, the cross-file pass: `references/cross-file.m
   (point 3 and the cross-file questions), `Regresja` (point 4), `Czytelność` (point 5), `CLAUDE.md` -
   since the page groups findings by it.
 - `PR Problem`, `PR Expected` and `PR Locations` are written ONLY when `target.htmlReportPath` is not
-  null. An `--only-md` run has no HTML page and so no way to post a comment, and its findings carry
-  the four fields above and nothing more.
-- `PR Problem`, `PR Expected` and `PR Locations` are the text of the pull request comment, so they
-  are the only fields written in ENGLISH — no Polish words, ever. Write them for a reviewer who sees
-  the comment on GitHub and never opens the report: everything needed to act on the finding has to
-  be in those three fields, and every concrete name the Polish `Problem` and `Expected Result` use
-  has to appear there too, in backticks.
-  - `PR Problem` — two sentences. The first says what is wrong at the cited lines, naming the
-    symbols involved (`method`, `field`, `selector`, `effect`, template element, style rule). The
-    second states the concrete consequence: the runtime behaviour, the regression risk, the leak or
-    the maintenance cost that makes it worth fixing.
-  - `PR Expected` — two to three sentences. The first is the state the code should be in; the rest
-    is the concrete way to get there — the operator, API, pattern, structure or test to use, and
-    where it goes. Carry over every concrete name the Polish `Expected Result` proposes (method,
-    field, action, selector, component, style class, translation key, spec file), so no part of the
-    proposal is left behind in the Polish report.
-  - `PR Locations` — a comma-separated list of every place the change has to be made, in the order
-    the work would be done. Write `` `<path or file name>` `` when the file itself is the target and
-    `` `<file>` → `<symbol>` `` when a specific method, effect, selector, template block, style rule
-    or key is. List the reported file first, then every other file the fix reaches (actions,
-    reducer, facade, template, styles, translations, spec). It is never empty — with nothing else to
-    name, it is the reported file alone.
-  Still no severity, no rule name, no Polish, and no sentence that only restates the Polish fields
-  without adding the English detail above.
+  null: an `--only-md` run cannot post a comment, and its findings carry the four fields above only.
+- They are the pull request comment, the only fields in ENGLISH — no Polish words, ever — written for
+  a reviewer who never opens the report: everything needed to act is in them, and every concrete
+  name the Polish `Problem` and `Expected Result` use appears there too, in backticks.
+  - `PR Problem` — two sentences: what is wrong at the cited lines, naming the symbols involved
+    (`method`, `field`, `selector`, `effect`, template element, style rule); then the concrete
+    consequence (runtime behaviour, regression risk, leak, maintenance cost).
+  - `PR Expected` — two to three sentences: the state the code should be in, then the concrete way
+    to get there (operator, API, pattern, structure or test, and where it goes), carrying over every
+    concrete name the Polish `Expected Result` proposes.
+  - `PR Locations` — comma-separated, every place the change has to be made, in work order:
+    `` `<path or file name>` `` for a whole file, `` `<file>` → `<symbol>` `` for a method, effect,
+    selector, template block, style rule or key; the reported file first, then every other file the
+    fix reaches. Never empty: at least the reported file.
+  No severity, no rule name, no Polish, no sentence that only restates the Polish fields.
 - The severity is a bold lead line — `<emoji> **<Severity>**` with NO leading `- ` — that opens the
   block; the other fields (seven, or four in an `--only-md` run) follow it as `- ` bullet lines in
   the order shown. Each field is its
@@ -718,35 +672,35 @@ Catching yourself thinking any of these means STOP and return to the file or che
 
 | Excuse | Reality |
 |---|---|
-| "Too large / trivial / renamed / similar to a file that passed" | Coverage never shrinks: the script already removed skippable files, moved code breaks structure and import rules exactly at its new location, and similarity is not compliance. A mechanical-only diff narrows what the file may REPORT to the gate's two questions — it never drops the file from the pass. |
-| "This rename/reformat drags in badly written code" | The mechanical-change gate: a renamed or reformatted line counts as untouched. Report only what the change BROKE and what the change ITSELF violates — never a violation that was already sitting there. |
+| "Too large / trivial / renamed / similar to a file that passed" | Coverage never shrinks; similarity is not compliance. A mechanical-only diff narrows what the file may REPORT, never whether it is walked. |
+| "This rename/reformat drags in badly written code" | A renamed or reformatted line counts as untouched: report only what the change BROKE and what it ITSELF violates. |
 | "This rule is pedantic here" | Rule weight is expressed through severity, never through omission. |
-| "I remember the instructions" | Verdicts come from the item texts of each file's bundle, read this run, item by item — not from memory. |
-| "This would work better a different way" | The behaviour-preserving gate: if the fix changes what working code does, how it flows, or how it looks versus the plan and the mockups, it is not a finding. Report only fixes the user cannot see. |
-| "This file already has plenty of findings" | Findings per file are unlimited. Stopping a checklist partway is skipping items. |
-| "This line already has a finding" | Findings are per rule, not per line. A cited line goes back through the remaining checklist items (Step 3 point 3, line sweep) — one line commonly breaks three or four rules. |
-| "I already reported this rule here" | You reported its first occurrence. The occurrence sweep (Step 3 point 3) searches the whole file for the rest and puts every one into `**Linia:**`. |
-| "Its kind walks only a few items — this file is barely reviewed" | Every item of its plan is walked, and the universal points apply to every file whatever its kind. A short plan is the rulebook's decision about that kind of file, not permission to skim it. |
-| "The gate probably fails, collapse the instruction" | A gate is answered from what the file HOLDS, and an unclear answer means the gate HOLDS. A wrongly failed gate silently drops a whole instruction — the widest unearned tick there is. |
-| "One big range is faster to write" | A range writes one verdict you reached for each of its items — "the subject is not here" — and the check accepts it only as `OK (brak wystąpień)` or `BRAMKA`. Ranging over items you did not walk is thirty unearned ticks on one line. |
-| "These items all look fine — one `OK (L12-22)` covers them" | Lines answer one item. Every item whose subject is in the file gets its own line with the lines its verdict was read from; the check refuses lines or a path on a range. |
-| "This item is about the whole file — `OK (L1-310)`" | A whole-file span points at nothing. Cite the lines that decide the item; a prohibition whose subject the file lacks is `brak wystąpień`, and a requirement met in another file names that file. The check refuses a span of half or more of a file of 20+ lines. |
-| "The spec is another file, so there is no line to cite" | Name that file: `OK (tests/user-card.component.spec.ts)`. The check looks the path up and refuses one that does not exist. |
-| "Context/time is running low" | Coverage outranks speed, and the coverage marker records what you actually walked. Keep going file by file. |
-| "This item is obviously fine, tick it" | A tick states you checked THIS file against THAT item and can name where you saw the answer. Obvious-looking is what unchecked items look like; check it, then tick it. |
-| "I will write the checklist once the file is done" | The block is the record of the walk: each line is written as its verdict is reached, and the file's part is composed before the next file's walk starts, in a batch as well. A block composed afterwards is a summary of what you remember, which is what the ticks exist to replace. |
-| "Ticking every item keeps the numbers clean" | The numbers are not the point; what was actually checked is. An unticked item with its reason is a finished, honest walk — an unearned tick is a false claim in a report someone will act on. |
-| "jscpd listed nothing, so nothing is duplicated" | jscpd matches copied token runs. Logic written again in other words, and a helper that already exists in a shared folder, reach the review only through the search of cross-file question 1 - the Grep tool over `target.snapshotDir`. |
-| "This jscpd candidate is short / only similar" | A candidate is dismissed only on the grounds cross-file question 1 lists: a dictated shape, parallel data, or the same syntax around different calls and fields. Every other one is a 🔴 High finding, whatever its length or kind. |
-| "Reading several files at once saves time" | Only the small files of one batch are read together (`target.batches`, Step 3 point 1), and each is still walked alone to its end, from its own Reads: with several files' code in front of you, the walk of each one drifts into a skim of all of them. Only the next batch's Reads may ride with the current batch's Writes. |
-| "`OK (pod X#n)` — the other item already reports it" | Code that breaks an item never passes it. When the two items are one requirement in two instructions, or two items of a `checklistPerFile` instruction, the finding names both and both are ticked `NARUSZENIE`; when they are two requirements, each gets its own finding (Step 3 point 3). |
-| "One finding per area of the file is tidier — list everything under it" | Each defect is its own finding. Items of one instruction in one `**Reguła:**` are refused by the part check: they are separate requirements, and a merged block reports one of them. Only a `checklistPerFile` instruction is one finding per file. |
-| "Both defects break the same item — one finding covers it" | An item names a rule; a finding names one fix. Two different changes under one item are two findings, each with its own lines, and the item's `NARUSZENIE` line carries both. |
-| "The methods are trivial, the gate fails" | Triviality never fails a gate: a one-line setter is a method and a lone `.next()` call is behaviour. Only a file holding none of the constructs the gate names fails it. |
-| "The check refused the part, tick the rest to get through" | The check refuses a false record, never an honest one: `[ ] … — NIEZWERYFIKOWANE: <narzędzie: / poza recenzją: / działająca aplikacja:> …` passes on every item no `FAKT` settles. Fix what it names in the draft with Edit: the hook checks the draft again and writes the part once it passes. |
-| "The project has no spec / no i18n / no such file, so the item cannot be verified" | A requirement nothing satisfies is `NARUSZENIE`. `NIEZWERYFIKOWANE` names a tool not run, a file outside the review, or data of the running app — never an absence in the code under review. |
-| "The bundle's `SONDA` line hit, so that is a finding" | A probe points; it never decides. Read the line: `NARUSZENIE` if it breaks the item, otherwise an `OK` that cites it and says why not. |
-| "This annotation is redundant — the type is inferred anyway" | A claim about a type, signature or value declared in another file is checked at that declaration before it is written: open it. `getUsers()` returning `Observable<any>` makes the annotation the only real type on the line, not a redundant one. |
+| "I remember the instructions" | Verdicts come from the item texts of each file's bundle, read this run, item by item. |
+| "This would work better a different way" | Behaviour-preserving gate: a fix that changes what working code does, or how it looks against the plan and the mockups, is no finding. |
+| "This file already has plenty of findings" | Findings per file are unlimited; stopping a checklist partway is skipping items. |
+| "This line already has a finding" | Findings are per rule, not per line: the line sweep (point 3) sends a cited line through the remaining items. |
+| "I already reported this rule here" | That was its first occurrence: the occurrence sweep (point 3) puts every other one into `**Linia:**`. |
+| "Its kind walks only a few items — this file is barely reviewed" | Every item of its plan and every universal point is walked: a short plan is the rulebook's decision, not permission to skim. |
+| "The gate probably fails, collapse the instruction" | A gate is answered from what the file HOLDS; an unclear answer means the gate HOLDS. |
+| "The methods are trivial, the gate fails" | Triviality never fails a gate: only a file holding none of the constructs the gate names fails it. |
+| "One big range is faster to write" | A range is one reached verdict per item, `OK (brak wystąpień)` or `BRAMKA` only; ranging over items you did not walk is an unearned tick per item. |
+| "These items all look fine — one `OK (L12-22)` covers them" | Lines answer one item: every item whose subject is in the file gets its own line; the check refuses lines or a path on a range. |
+| "This item is about the whole file — `OK (L1-310)`" | Cite the lines that decide the item, `brak wystąpień` for an absent prohibition, or the file that meets a requirement; the check refuses a span of half or more of a file of 20+ lines. |
+| "The spec is another file, so there is no line to cite" | Name that file: `OK (tests/user-card.component.spec.ts)`. |
+| "Context/time is running low" | Coverage outranks speed: keep going file by file; the marker records what you walked. |
+| "This item is obviously fine, tick it" | A tick states you checked THIS file against THAT item and can name where you saw the answer. |
+| "I will write the checklist once the file is done" | Each block line is written as its verdict is reached, and the part before the next file's walk starts. |
+| "Ticking every item keeps the numbers clean" | An unticked item with its reason is an honest walk; an unearned tick is a false claim. |
+| "jscpd listed nothing, so nothing is duplicated" | Logic rewritten in other words and an existing shared helper reach the review only through cross-file question 1's Grep over `target.snapshotDir`. |
+| "This jscpd candidate is short / only similar" | Dismissed only on cross-file question 1's grounds; every other candidate is a 🔴 High finding. |
+| "Reading several files at once saves time" | Only one batch's small files are read together, each still walked alone to its end from its own Reads (point 1). |
+| "`OK (pod X#n)` — the other item already reports it" | Code that breaks an item never passes it: one requirement in two items is one finding naming both, two requirements are two findings; both ticked `NARUSZENIE` (point 3). |
+| "One finding per area of the file is tidier — list everything under it" | Each defect is its own finding; only a `checklistPerFile` instruction is one finding per file. |
+| "Both defects break the same item — one finding covers it" | An item names a rule, a finding names one fix: two fixes are two findings, the item's `NARUSZENIE` line carries both. |
+| "The check refused the part, tick the rest to get through" | `NIEZWERYFIKOWANE` with one of the three reasons passes on every item no `FAKT` settles: fix what the check names in the draft with Edit. |
+| "The project has no spec / no i18n / no such file, so the item cannot be verified" | A requirement nothing satisfies is `NARUSZENIE`, never `NIEZWERYFIKOWANE`. |
+| "The bundle's `SONDA` line hit, so that is a finding" | A probe points, never decides: `NARUSZENIE` if the line breaks the item, else an `OK` that cites it and says why not. |
+| "This annotation is redundant — the type is inferred anyway" | A claim about a type, signature or value declared in another file is checked at that declaration first. |
 
 
 ## The rulebook — addresses and plans
@@ -754,11 +708,8 @@ Catching yourself thinking any of these means STOP and return to the file or che
 Never skip or skim the `## Plan` of a bundle: with the rulebook notes it is the review rulebook.
 
 Every checklist item has an address, `<id>#<n>`: item `n` of instruction `<id>`, the same number in every kind that walks it.
-Take addresses from the bundle only: never number, list or count items yourself, and never through Bash.
-The bundle's plan (the context's `checklistPlans` entry of the file's kind) lists exactly the items its file is walked against, in the order they are walked, and its `pozycji planu:` is their sum (`checklistTotal`).
-Walk exactly those numbers under the addresses it gives them, and never renumber a narrowed instruction from 1: `accessibility#12` is item 12 whether or not `#1-11` are in the plan.
+Take addresses from the bundle's plan only (Step 3 point 1): never number, list or count items yourself, never through Bash, and never renumber a narrowed instruction from 1: `accessibility#12` is item 12 whether or not `#1-11` are in the plan.
 A plan shorter than the rulebook is a decision, not an omission: an instruction or an item the plan does not list is not this file's rule - never walked, never ticked and never reported, not even when the file happens to break it.
 A file no kind describes has no plan: it is reviewed against `CLAUDE.md` and the universal points only.
-An instruction with a `Bramka:` line declares a gate (`checklistGates`), answered per file before its items (Step 3 point 2); one whose items are facets of one requirement (`checklistPerFile`) is a single finding per file (Step 3 point 3).
 The project `CLAUDE.md` is a rulebook, not a numbered checklist: its rules decide verdicts and override conflicting instruction items, but they get no `<id>#<n>` line of their own.
 <!-- walk:end -->

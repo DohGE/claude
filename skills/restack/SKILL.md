@@ -103,7 +103,8 @@ Strip the flags first, wherever they sit:
 - `--no-onto-base` → `ONTO_BASE=no`: the bottom stays where it is; only the parts above it are
   put back on each other.
 - `--resume` → the previous climb stopped at a part that has landed since (its conflict agent, or
-  the user, pushed it): Step 3 with `--resume=yes`, Step 2 skipped.
+  the user, pushed it), or at a gate that timed out (that part moves again): Step 3 with
+  `--resume=yes`, Step 2 skipped.
 - `--start=<part>` with `--parent-old-tip=<sha>` → start a climb at that part by hand. The script refuses
   a `<sha>` that part is not built on (not its ancestor), before any worktree.
 - `--dry-run` → Step 2 only.
@@ -160,9 +161,9 @@ plus what a side added), are merged by the script and proved by that gate - neve
 climb first checks that git can write commits (`user.name`, `user.email`); without them it stops
 before any worktree, with an `errors` entry that names what is missing. The JSON:
 
-- `stack`, `base`, `prs`; `resumedAfter` with `--resume=yes`;
+- `stack`, `base`, `prs`; `resumedAfter` with `--resume=yes` (`retried`: the timed-out part moved again);
 - `parts[]`, one per part it reached, bottom-up: `branch`, `parent`, `status`, `commit` (new sha),
-  `oldTip` (where it stood before), `rebased`, `pushed`, `gate` (verdict), `redSteps`,
+  `oldTip` (where it stood before), `rebased`, `pushed`, `gate` (verdict), `redSteps`, `timedOutSteps`,
   `conflictFiles` (the first 10), `conflictCount`, `oldParentTip`, `autoResolved`, `squashed`
   (`commits` of a squash-merged parent left out), `worktree` (kept only when it did not land),
   `agentPrompt` / `agentPromptErrors` (a conflict, or a red gate after a clean move: `mode: adapt`),
@@ -187,6 +188,9 @@ Act on the LAST part:
 - `gate-red` with `mode: adapt` → Step 4: the move went through and the part's gate is red on what
   the parts below changed; the same agent adapts it (its brief says how).
 - `gate-red` without it → stop. Name each red step with its `errorsPath`; the worktree stays for the user.
+- `gate-timeout` → stop, no agent: every failed step timed out twice (`timedOutSteps[]`), so the
+  move is not proven and not red. The part is back where it was, its worktree gone. Name each step
+  with its `logPath`; `/doh:restack --resume` moves it again later.
 - `push-rejected` → stop. Somebody pushed to that branch during the climb; say so.
 - `error` → stop with its `errors` (a missing `user.name`/`user.email` is named there, never as a
   conflict).
@@ -195,7 +199,8 @@ Act on the LAST part:
 
 The climb has already rendered the conflict agent's brief: the stopped part's `agentPrompt`. Never
 render or assemble it yourself. `agentPrompt` null → stop and report its `agentPromptErrors`. Then
-spawn it (Agent tool, `subagent_type: "general-purpose"`, background):
+spawn it (Agent tool, `subagent_type: "doh:pipeline-worker"` when your Agent tool lists that type,
+else `general-purpose`, background):
 
     Your complete instructions are in the file <agentPrompt>. Read it in full with the Read tool
     before doing anything else, then follow it exactly. It is already resolved: every path,
@@ -213,7 +218,7 @@ Wait for its notification; never predict it. It ends with one JSON object:
   (AskUserQuestion, in Polish, the agent's options as the options), then send the answer to the
   same agent (SendMessage, to its id). It resumes from the rerere record of what it already
   settled and ends again with one JSON object.
-- any other `error` → stop; report it with the worktree's path.
+- any other `error` → stop; report it with the worktree's path (`gate: "timeout"`: as a timeout, not red).
 
 ## Step 5 — Check and summary (Polish)
 

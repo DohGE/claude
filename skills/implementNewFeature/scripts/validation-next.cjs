@@ -79,6 +79,9 @@ function nextPhase({ taskDir, restart = false }) {
   }
   if (!fs.existsSync(planFile)) return { next: 'prepare' };
   const plan = readJson(planFile);
+  // Only what environment.cjs records before the prepare agent writes its plan (`backendsDown`):
+  // no plan yet, and nothing an earlier attempt got wrong.
+  if (plan && typeof plan === 'object' && Object.keys(plan).every((key) => key === 'backendsDown')) return { next: 'prepare' };
   const problems = planProblems(plan);
   // The authors and the verify agent work from context.md; a plan without it is half a hand-over.
   if (!problems.length && !fs.existsSync(path.join(dir, 'context.md'))) problems.push('validation/context.md is missing');

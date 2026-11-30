@@ -18,7 +18,7 @@
 //   4  WAITER_RUNNING <pid>            a drain while this session's waiter for the task still listens
 //   4  WAITER_SUPERSEDED               a newer waiter of this session took the task over
 //   5  ORCHESTRATOR_RUNNING <session>  another session orchestrates this task; leave it to that one
-//   6  SERVER_GONE                     the server does not answer: the run is over
+//   6  SERVER_GONE                     the server has not answered for two minutes: the run is over
 //   7  TASK_GONE                       the server has no such task
 // The task notification carries the exit code, so a 3 or a 4 needs no Read of the output at all:
 // on a run with a night in it, the wake-ups that only said WAIT_TIMEOUT were a quarter of the
@@ -31,11 +31,21 @@
 // a question and kept the orchestrator deaf for its whole window. Hence also the refusal below
 // to start at all when the output goes nowhere.
 //
-// 50 minutes, not longer: a waiter that ends is also a turn that keeps the conversation's
-// prompt cache warm, and the orchestrator re-arms it at once. `--minutes 0` asks once without
-// waiting, for whatever is already queued, and never takes the task over.
+// `--minutes` is the window: 50 by default, while work runs and a waiter that ends is a turn
+// that keeps the prompt cache warm. `--minutes 0` waits with NO deadline - the one waiter armed
+// while the task waits only for the user (a question, a gate, a failure, the summary): every
+// renewal after the cache had expired rewrote the whole conversation, 17 renewals of 162-173k
+// cache-write tokens over one weekend, and a "Create pull request" pressed after the summary's
+// last renewal sat unanswered until the user typed in the terminal (2026-11-30). Its lock is
+// renewed every poll, so it stays fresh for as long as the waiter lives. A short window
+// (`--minutes 0.1`) is the foreground drain of whatever is already queued.
 //
-// Usage: node wait-answer.cjs --port <port> --task <taskId> [--minutes 50] [--session <id>]
+// SERVER_GONE only after the server stayed silent for about two minutes: a failed poll is retried
+// with backoff, with a cheap request in between to see whether the server is back. One failed
+// poll used to end the listening for good - a run stalled 23 hours on it (2026-11-24), and twice a
+// `curl` right after showed the server alive.
+//
+// Usage: node wait-answer.cjs --port <port> --task <taskId> [--minutes 50 | 0] [--session <id>]
 
 const fs = require('node:fs');
 const http = require('node:http');
@@ -51,10 +61,14 @@ const pollSeconds = 290;
 // presses a gate a second later is one wake-up of the orchestrator, not two - and every wake-up
 // re-reads its whole conversation.
 const settleSeconds = 2;
+// How long the server may stay silent before it counts as gone, and the pauses between the
+// checks of whether it is back.
+const goneAfterMs = 2 * 60 * 1000;
+const backoffMs = [2000, 4000, 8000, 15000, 30000];
 
-function getJson(port, query, timeoutMs) {
+function getJson(port, urlPath, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port, path: `/api/answer${query}`, timeout: timeoutMs }, (res) => {
+    const req = http.get({ host: '127.0.0.1', port, path: urlPath, timeout: timeoutMs }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => { body += chunk; });
@@ -97,6 +111,13 @@ function outputDiscarded(fd = 1) {
 // pid says - the pid may have been reused. A live holder of the same session is replaced by a
 // waiter with a window (`takeover`) - the server then retires the holder's poll - and only a
 // drain steps aside for it; another session's holder is that session's task either way.
+// A waiter with no deadline writes the window of one poll and renews `startedAt` before every
+// poll (writeLock): a reader - this file, pipeline-hooks.cjs - then needs no rule of its own for it.
+function writeLock(lockPath, windowMs, session) {
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now(), windowMs,
+    session: session || null }));
+}
+
 function acquireLock(lockPath, windowMs, session, takeover) {
   try {
     const held = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
@@ -107,8 +128,7 @@ function acquireLock(lockPath, windowMs, session, takeover) {
       return held;
     }
   } catch {}
-  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now(), windowMs,
-    session: session || null }));
+  writeLock(lockPath, windowMs, session);
   return null;
 }
 
@@ -118,12 +138,15 @@ function releaseLock(lockPath) {
   } catch {}
 }
 
+// `windowMs`: Infinity waits with no deadline; 0 asks once without waiting and takes nothing over.
 async function waitAnswer({ port, task, session = process.env.CLAUDE_CODE_SESSION_ID, windowMs, pollS = pollSeconds,
-  settleS = settleSeconds, lockDir = os.tmpdir(), waiterId = String(process.pid),
-  write = (line) => process.stdout.write(`${line}\n`) }) {
+  settleS = settleSeconds, lockDir = os.tmpdir(), waiterId = String(process.pid), goneMs = goneAfterMs,
+  backoff = backoffMs, request = getJson, write = (line) => process.stdout.write(`${line}\n`) }) {
   const lockPath = path.join(lockDir, `doh-answer-waiter-${port}-${task}.json`);
   const takeover = windowMs > 0;
-  const holder = acquireLock(lockPath, windowMs, session, takeover);
+  const endless = windowMs === Infinity;
+  const lockWindow = endless ? pollS * 1000 : windowMs;
+  const holder = acquireLock(lockPath, lockWindow, session, takeover);
   if (holder) {
     // Another session's waiter is that session's claim on the task, made before the server
     // could be asked.
@@ -134,16 +157,26 @@ async function waitAnswer({ port, task, session = process.env.CLAUDE_CODE_SESSIO
     write(`WAITER_RUNNING ${holder.pid}`);
     return 'WAITER_RUNNING';
   }
-  // Only the first poll takes the task over: a later one of this waiter - the next slice, a settle
-  // poll - must not retire a waiter that started after it. A drain names no waiter: it owns
-  // nothing, so it is never retired either, and the lock above already kept it off a live one.
+  // Only the first poll the server answers takes the task over: a later one of this waiter - the
+  // next slice, a settle poll - must not retire a waiter that started after it. A drain names no
+  // waiter: it owns nothing, so it is never retired either, and the lock above already kept it off
+  // a live one.
   let first = takeover;
-  const query = (waitS) => {
-    const q = `?taskId=${encodeURIComponent(task)}`
-      + (session ? `&session=${encodeURIComponent(session)}` : '') + (waitS ? `&wait=${waitS}` : '')
-      + (takeover ? `&waiter=${encodeURIComponent(waiterId)}` : '') + (first ? '&takeover=1' : '');
-    first = false;
-    return q;
+  const query = (waitS) => `/api/answer?taskId=${encodeURIComponent(task)}`
+    + (session ? `&session=${encodeURIComponent(session)}` : '') + (waitS ? `&wait=${waitS}` : '')
+    + (takeover ? `&waiter=${encodeURIComponent(waiterId)}` : '') + (first ? '&takeover=1' : '');
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // After a failed poll: whether the server answers again before it has been silent for `goneMs`.
+  // Any HTTP answer to a request that takes nothing off the queue counts as back.
+  const back = async (since) => {
+    for (let i = 0; Date.now() - since < goneMs; i++) {
+      await sleep(Math.max(0, Math.min(backoff[Math.min(i, backoff.length - 1)], goneMs - (Date.now() - since))));
+      try {
+        await request(port, `/api/orchestrator?taskId=${encodeURIComponent(task)}`, 5000);
+        return true;
+      } catch { /* still silent */ }
+    }
+    return false;
   };
   // The server's no to the poll itself, as opposed to an empty one.
   const refused = (reply) => {
@@ -159,15 +192,21 @@ async function waitAnswer({ port, task, session = process.env.CLAUDE_CODE_SESSIO
   };
   try {
     const deadline = Date.now() + windowMs;
+    let silentSince = 0;
     do {
+      if (endless) writeLock(lockPath, lockWindow, session);
       const waitS = windowMs > 0 ? Math.max(1, Math.min(pollS, Math.ceil((deadline - Date.now()) / 1000))) : 0;
       let reply;
       try {
-        reply = await getJson(port, query(waitS), (waitS + 30) * 1000);
+        reply = await request(port, query(waitS), (waitS + 30) * 1000);
       } catch {
+        silentSince = silentSince || Date.now();
+        if (await back(silentSince)) continue;
         write('SERVER_GONE');
         return 'SERVER_GONE';
       }
+      silentSince = 0;
+      first = false;
       const no = refused(reply);
       if (no) return no;
       if (reply.superseded) {
@@ -178,12 +217,12 @@ async function waitAnswer({ port, task, session = process.env.CLAUDE_CODE_SESSIO
       write(`ANSWER ${JSON.stringify(reply.answer)}`);
       // Whatever else is already queued goes out in the same wake-up, and so does what arrives
       // within `settleS` of the last one: the first empty poll of that length ends the wake-up.
-      // A drain (`--minutes 0`) only takes what is there.
+      // A waiter with no window at all (`windowMs` 0) only takes what is there.
       const settleFor = windowMs > 0 ? settleS : 0;
       for (let settle = 0; ;) {
         let next;
         try {
-          next = await getJson(port, query(settle), (settle + 30) * 1000);
+          next = await request(port, query(settle), (settle + 30) * 1000);
         } catch {
           break;
         }
@@ -220,7 +259,7 @@ if (require.main === module) {
   }
   // The task names the lock file, so only what a task id is made of gets that far.
   if (!port || !/^[A-Za-z0-9_-]+$/.test(task) || !(minutes >= 0)) {
-    process.stderr.write('usage: node wait-answer.cjs --port <port> --task <taskId> [--minutes 50] [--session <id>]\n');
+    process.stderr.write('usage: node wait-answer.cjs --port <port> --task <taskId> [--minutes 50 | 0 (no deadline)] [--session <id>]\n');
     process.exitCode = 2;
   } else if (outputDiscarded()) {
     // It would still take the answers off the server, and nobody would ever read them.
@@ -228,10 +267,10 @@ if (require.main === module) {
       + '(never `&`, `> /dev/null`, nohup or Start-Process); nothing was taken from the server\n');
     process.exitCode = 2;
   } else {
-    waitAnswer({ port, task, session, windowMs: minutes * 60000 }).then((result) => {
+    waitAnswer({ port, task, session, windowMs: minutes === 0 ? Infinity : minutes * 60000 }).then((result) => {
       process.exitCode = EXIT_CODES[result] ?? 0;
     });
   }
 }
 
-module.exports = { waitAnswer, outputDiscarded, EXIT_CODES };
+module.exports = { waitAnswer, outputDiscarded, EXIT_CODES, getJson };

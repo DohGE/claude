@@ -7,7 +7,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { waitAnswer, EXIT_CODES } = require('./wait-answer.cjs');
+const { waitAnswer, EXIT_CODES, getJson } = require('./wait-answer.cjs');
 
 // The real server's contract: `{answer}` per GET, `null` once the wait runs out; `status` and
 // `body` stand in for its refusals. Every request's URL lands in `seen`.
@@ -84,7 +84,7 @@ test('an empty window ends in WAIT_TIMEOUT and releases the lock', async (t) => 
   assert.deepStrictEqual(fs.readdirSync(dir), []);
 });
 
-test('--minutes 0 asks once, without waiting, and still drains what is queued', async (t) => {
+test('a window of 0 asks once, without waiting, and still drains what is queued', async (t) => {
   const seen = [];
   const port = await fakeServer(t, [], { delayMs: 3000, seen });
   const lines = [];
@@ -97,14 +97,63 @@ test('--minutes 0 asks once, without waiting, and still drains what is queued', 
   assert.strictEqual(drained.length, 2);
 });
 
-test('a server that is gone ends in SERVER_GONE', async (t) => {
+async function freePort() {
   const probe = http.createServer();
   await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
-  const freePort = probe.address().port;
+  const port = probe.address().port;
   await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+test('a server that stays silent ends in SERVER_GONE, after the checks of whether it is back', async (t) => {
+  const port = await freePort();
   const lines = [];
-  assert.strictEqual(await waitAnswer({ port: freePort, task: 't1', windowMs: 5000, lockDir: lockDir(t), write: (l) => lines.push(l) }), 'SERVER_GONE');
+  const asked = [];
+  const request = (p, urlPath, timeoutMs) => { asked.push(urlPath.split('?')[0]); return getJson(p, urlPath, timeoutMs); };
+  const started = Date.now();
+  assert.strictEqual(await waitAnswer({ port, task: 't1', windowMs: 5000, lockDir: lockDir(t), goneMs: 400, backoff: [50, 100], request, write: (l) => lines.push(l) }), 'SERVER_GONE');
   assert.deepStrictEqual(lines, ['SERVER_GONE']);
+  assert.ok(Date.now() - started >= 400, 'not before the silence lasted goneMs');
+  assert.deepStrictEqual([asked[0], asked.slice(1).every((p) => p === '/api/orchestrator'), asked.length > 2], ['/api/answer', true, true]);
+});
+
+// 2026-11-24: one failed poll wrote SERVER_GONE, the orchestrator stopped listening, and the run
+// stalled 23 hours on a server that was alive.
+test('a poll that fails is retried once the server answers again, and the retry still takes the task over', async (t) => {
+  const port = await freePort();
+  const seen = [];
+  const lines = [];
+  const waiting = waitAnswer({ port, task: 't1', windowMs: 10000, lockDir: lockDir(t), waiterId: 'w1', goneMs: 8000, backoff: [100], write: (l) => lines.push(l) });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const server = http.createServer((req, res) => {
+    seen.push(req.url);
+    res.end(JSON.stringify(req.url.startsWith('/api/answer') ? { answer: seen.length > 2 ? null : { kind: 'answer', taskId: 't1', value: 'a' } } : { taskId: 't1' }));
+  });
+  t.after(() => server.close());
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  assert.strictEqual(await waiting, 'ANSWER');
+  assert.deepStrictEqual(lines, ['ANSWER {"kind":"answer","taskId":"t1","value":"a"}']);
+  assert.match(seen[0], /^\/api\/orchestrator\?taskId=t1$/);
+  assert.match(seen[1], /&takeover=1$/);
+});
+
+test('a window of Infinity waits past any deadline, its lock renewed with every poll', async (t) => {
+  const dir = lockDir(t);
+  let polls = 0;
+  const locks = [];
+  const server = http.createServer((req, res) => {
+    polls += 1;
+    locks.push(JSON.parse(fs.readFileSync(path.join(dir, `doh-answer-waiter-${server.address().port}-t1.json`), 'utf8')));
+    setTimeout(() => res.end(JSON.stringify({ answer: polls === 4 ? { kind: 'decision', taskId: 't1', decision: 'create_pr' } : null })), 30);
+  });
+  t.after(() => server.close());
+  const port = await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+  const lines = [];
+  assert.strictEqual(await waitAnswer({ port, task: 't1', windowMs: Infinity, pollS: 1, settleS: 0, lockDir: dir, write: (l) => lines.push(l) }), 'ANSWER');
+  assert.match(lines[0], /create_pr/);
+  // A finite window of one poll, renewed: readers judge it like any other lock.
+  assert.ok(locks.slice(0, 3).every((l) => l.windowMs === 1000 && l.pid === process.pid));
+  assert.ok(locks[2].startedAt >= locks[0].startedAt);
 });
 
 test('a task another session orchestrates is ORCHESTRATOR_RUNNING, a removed one TASK_GONE', async (t) => {
@@ -147,14 +196,26 @@ test('the exit code says which line the waiter printed, and a waiter whose outpu
     child.on('close', (code) => resolve({ code, out, err }));
   });
   const seen = [];
-  const port = await fakeServer(t, [], { seen });
+  const port = await fakeServer(t, [], { seen, delayMs: 1000 });
   const task = `x${process.pid}`;
-  const timeout = await run(['--port', String(port), '--task', task, '--minutes', '0'], 'pipe');
+  // A fractional window is the short foreground drain.
+  const timeout = await run(['--port', String(port), '--task', task, '--minutes', '0.01'], 'pipe');
   assert.deepStrictEqual([timeout.code, timeout.out], [EXIT_CODES.WAIT_TIMEOUT, 'WAIT_TIMEOUT\n']);
   const discarded = await run(['--port', String(port), '--task', task, '--minutes', '0'], 'ignore');
   assert.strictEqual(discarded.code, 2);
   assert.match(discarded.err, /run_in_background/);
   assert.strictEqual(seen.length, 1, 'the discarded one took nothing off the server');
+  // `--minutes 0`: no deadline - full-length polls until something arrives.
+  const queue = [];
+  const answered = await fakeServer(t, queue, { seen, delayMs: 200 });
+  seen.length = 0;
+  setTimeout(() => queue.push({ kind: 'answer', taskId: 'y', value: 'a' }), 500);
+  const endless = spawn(process.execPath, [script, '--port', String(answered), '--task', `y${process.pid}`, '--minutes', '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  endless.stdout.on('data', (d) => { out += d; });
+  const code = await new Promise((resolve) => endless.on('close', resolve));
+  assert.deepStrictEqual([code, out], [EXIT_CODES.ANSWER, 'ANSWER {"kind":"answer","taskId":"y","value":"a"}\n']);
+  assert.match(seen[0], /&wait=290&/);
 });
 
 test('a waiter for another task of the same server does not wait for this one', async (t) => {

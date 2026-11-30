@@ -21,14 +21,15 @@ run that was green. A script costs nothing while it runs; an agent is spawned on
    (`FIXUPS_KEPT <reason>` → failure protocol). Without it `doh:codeReview staged` sees only what
    sits over the last part.
 2. Spawn the review agent from `references/review-agent.md`, per "Spawning a sub-agent"
-   (`task-info.cjs --step=9 --render` fills `STEP=9`, `STEP_NAME`, `REVIEW_SECTION`,
+   (`doh:pipeline-step`; `task-info.cjs --step=9 --render` fills `STEP=9`, `STEP_NAME`, `REVIEW_SECTION`,
    `REPORT_FILE=final-review-report.md`, `DEFAULT_RUNS=one run with --since-last`, the walker flags
    of finalWalker and the model and effort of finalFixer). It makes the runs, fixes the findings,
    proves the specs its fixes touch and ends with the work staged — it runs no suite.
 3. `{"type":"result","findingsFixed":N,"findingsRejected":N,"reviewSummary"}` (also in
    `<SESSION>/tasks/T/results/step-9.json`) → a split task runs `split.commands.fixups` now
    (`FIXUPS_APPLIED {…}`, `NOTHING_STAGED`, or `FIXUPS_KEPT <reason>` — keep that line for the
-   step's report). Then start the regression, Bash `run_in_background: true`:
+   step's report; the parts it moved are checked by point 4). Then start the regression, Bash
+   `run_in_background: true`:
 
        node "<SKILL_DIR>/scripts/regression.cjs" --root="<ROOT>" --task-dir="<SESSION>/tasks/T" --project="<PROJECT>" --base=<BASE>
 
@@ -47,10 +48,15 @@ run that was green. A script costs nothing while it runs; an agent is spawned on
      red lines and naming the paths.
    - `REGRESSION_BLOCKED` (exit 3) → the machine, not the code. `E2E_BLOCKED unreachable <url> …`
      → the backend is the user's to start: POST
-     `{"taskId":"T","question":{"id":"backend1","text":"<the line, in the user's language, and what usually brings that backend up>","options":["<the backend answers now — run it again>"]}}`,
-     wait for the `answer`, run the regression again. Any other `E2E_BLOCKED` (the dev server did
-     not come up, `mocks.patch` does not apply any more, no free port) → failure protocol with
-     that line.
+     `{"taskId":"T","question":{"id":"backend1","text":"<the line, in the user's language, and what usually brings that backend up>","options":["<the backend answers now — run it again>","<it will not answer — go on without it>"]}}`,
+     wait for the `answer`, run the regression again. "Go on without it" (or words to that
+     effect) → first `node "<SKILL_DIR>/scripts/environment.cjs" backend-down --task-dir="<SESSION>/tasks/T" --url=<url> "--why=<the user's words>"`
+     (add `--project="<PROJECT>"` when they say it never answers there); the URL then blocks no
+     run. `UNIT_TIMEOUT`, `E2E_TIMEOUT`, `PRECOMMIT_TIMEOUT <errorsPath> (<reason>)` → timed out
+     twice: not proven, not broken — never a fix agent, no fix round. POST the line as a
+     `logEntry` and run the regression again once; a second timeout → failure protocol with the
+     line. Any other `E2E_BLOCKED` (the dev server did not come up, `mocks.patch` does not apply
+     any more, no free port) → failure protocol with that line.
 4. A split task proves every part on its own before the step may complete — every part is a pull
    request of its own, and the fix-ups of steps 6, 5 and 9 were folded into parts nobody built
    alone since. Bash `run_in_background: true`: `split.commands.verifyParts`. POST
@@ -60,7 +66,12 @@ run that was green. A script costs nothing while it runs; an agent is spawned on
      regression-fix agent as a red regression (its brief knows what a red part means); then
      `split.commands.fixups` and `split.commands.verifyParts` again. Counted with the fix rounds
      of point 3: two in all, then the failure protocol.
-   - `PARTS_BLOCKED <reason>` → failure protocol with that line.
+   - `PARTS_BLOCKED <reason>` → failure protocol with that line (a `PART <n> BLOCKED its unit
+     tests ran no test: …` line among them: the part's test command ran nothing, so it is not
+     proven — the line goes into the failure, never "the parts pass"). Only timeouts
+     (`PARTS_BLOCKED … (a step timed out)`) → `verifyParts` again once first (green parts are
+     not run again); never a fix agent.
+   - `PARTS_NO_LINT <reason>` (any verdict) → POST it as a `logEntry`: no part was linted.
 5. Delete `<SESSION>/tasks/T/auth.json` if it exists (the regression run was its last consumer, so
    the credentials die with the step, not with the pipeline), then POST
    `{"taskId":"T","step":9,"status":"completed","progress":100}`, run

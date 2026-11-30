@@ -115,7 +115,8 @@ A window made only of files whose kind declares a `walker` setting — the model
 The windows are independent: each walker writes the parts of its own files, in order, and the part check asks each part only for the parts before it in its window.
 A target has no windows (the summary's `windows` is 0) when it is the run's only target and small enough to walk here, and for a resume with `resume.drafts`; in a run of several targets each has at least one window, so the workflow walks them all while this conversation stays small: walk it yourself — Step 2, then `target.start`, whose Reads open the first batch, in ONE message.
 With windows you do not walk the files yourself. Take the first way this session has:
-1. **The Workflow tool.** Right after Step 1, before you walk any target yourself, call `Workflow` ONCE with `scriptPath` exactly as the summary's `workflow` gives it — and `args` only when the summary has them: the script's copy in the run folder carries them. One run for every target with windows — this skill's instructions are the opt-in the tool asks for, so do not ask the user again.
+1. **The Workflow tool.** Right after Step 1, before you walk any target yourself, call `Workflow` ONCE with `scriptPath` and `args` exactly as the summary's `workflow` gives them (`args` as a JSON object, verbatim, never a string). One run for every target with windows — this skill's instructions are the opt-in the tool asks for, so do not ask the user again.
+   A refused or failed call is never sent again, in any form: take way 2 at once.
    The workflow walks its lanes of windows at once over all its targets (a window of a later stacked part waits for the window whose verdicts it carries), starts a stopped walker once more (it skips every part on disk), lets a light walker close each target's items left open for a readable outside file (`gaps`, `GAPS DONE`), sends each target's cross-file pass to a fresh `doh:codereview-cross` as soon as that is done, and notifies you once, with `{ targets: [{ dir, windows, failed, gaps, cross }] }` (`dir` is the target's `workDir`).
    Then walk the targets without windows here, cross-file pass included; end your turn once only the workflow is left.
    The result names per target `walked` (windows done) and under `windows` only the ones that are not, and at the top `next`: the assembly command, the same line as `commands.assembleAll`.
@@ -189,7 +190,7 @@ After a compaction, the hook names what of them to read again.
         (`threads` 0 → say so in Polish and skip the rest of this point).
      2. Render `<SKILL_DIR>/references/lessons-agent.md` with `<SKILL_DIR>/../../scripts/render-agent-prompt.cjs`
         (`--set=HISTORY=<that json> --set=OUT=<PROJECT>/.claude/doh/codeReview/pr-lessons.json --set=PROJECT=<PROJECT>`)
-        and spawn one `general-purpose` agent on it (foreground); it ends with `LESSONS <count> <path>`.
+        and spawn one agent on it (foreground): `doh:pipeline-worker` when your Agent tool lists that type, else `general-purpose`; it ends with `LESSONS <count> <path>`.
      3. `node "<SKILL_DIR>/scripts/pr-lessons.cjs" --action=list --project="<PROJECT>" --from="<that lessons json>"`:
         show the user, in Polish, every candidate numbered, with the ones the project's rules already
         hold (`known`) marked, and ask (AskUserQuestion: all new ones / only the numbers I type / none).

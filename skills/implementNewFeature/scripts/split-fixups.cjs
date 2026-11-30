@@ -19,15 +19,27 @@
 //
 // Nothing is replayed: part n is rebuilt as its own tree plus every fix owned by parts 1..n, so two
 // fixes on adjacent lines of different parts cannot conflict the way a rebase would make them.
+//
+// A NEW file goes to the earliest part one of whose fixes names it (an import, a templateUrl),
+// else to the last part: a fix that moved a helper into a file of its own used to leave the file
+// in the last part and its imports in parts 1 and 2, which then could not compile on their own
+// (2026-11-26, found a day later and repaired by hand).
+//
+// `--take=<path>:<n>` (repeatable) re-splits: the task's whole change to <path> - a file or a
+// folder - belongs to part n. Parts before n hold <path> as the base has it, part n and every
+// later one as the feature ends up. It is the repair of `PART <n> RED` when part n needs what a
+// later part adds: the final tree never changes, only which part carries what. It works with
+// nothing staged, keeps the old tips under refs/doh/split-backup/, and prints
+// `FIXUPS_APPLIED {…,"taken":<files>}`.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const git = (root, args, env) => execFileSync('git', ['-C', root, ...args], {
+const git = (root, args, env, input) => execFileSync('git', ['-C', root, ...args], {
   encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024,
-  env: env ? { ...process.env, ...env } : process.env
+  env: env ? { ...process.env, ...env } : process.env, ...(input === undefined ? {} : { input })
 });
 const tryGit = (root, args) => { try { return git(root, args).trim(); } catch (_e) { return null; } };
 
@@ -54,7 +66,7 @@ function parseDiff(diff) {
   let cur = null;
   for (const line of diff.split('\n')) {
     if (line.startsWith('diff --git ')) {
-      cur = { header: [line], hunks: [], file: null, added: false };
+      cur = { header: [line], hunks: [], file: null, added: false, path: null };
       files.push(cur);
     } else if (!cur) continue;
     else if (line.startsWith('@@')) {
@@ -68,6 +80,8 @@ function parseDiff(diff) {
       if (line === '--- /dev/null') cur.added = true;
       const m = /^--- a\/(.*)$/.exec(line);
       if (m) cur.file = m[1];
+      const to = /^\+\+\+ b\/(.*)$/.exec(line);
+      if (to) cur.path = to[1];
     }
   }
   return files;
@@ -132,6 +146,52 @@ function mapLine(root, commit, tip, file, line, insertion) {
   return line + offset;
 }
 
+// The name other code calls a file by: its basename, without the extension an import leaves out.
+function referenceName(file) {
+  const base = String(file || '').split('/').pop();
+  const name = base.replace(/\.(?:ts|tsx|js|jsx|mjs|cjs)$/, '');
+  return name.length >= 4 && !/^index$/i.test(name) ? name : null;
+}
+
+// Named the way a path ends: after a slash or a quote, before a quote, a dot or the line's end.
+function namesIt(name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?:^|[/\'"`])' + escaped + '(?:[\'"`.]|$)', 'm');
+}
+
+const addedLines = (hunks) => hunks.flatMap((x) => x.h.body.filter((l) => l[0] === '+')).join('\n');
+
+// A new file belongs to the earliest part that needs it: the earliest part one of whose fixes
+// names it, and no later than a new file that names it. Nobody names it - the last part.
+function placeNewFiles(owned, parts) {
+  const added = owned.filter((o) => o.f.added && o.f.path && o.hunks.length).map((o) => {
+    const name = referenceName(o.f.path);
+    return { o, names: name ? namesIt(name) : null, text: addedLines(o.hunks), owner: parts };
+  });
+  for (const a of added) {
+    if (!a.names) continue;
+    for (const o of owned) {
+      if (o.f.added) continue;
+      for (const x of o.hunks) if (x.owner < a.owner && a.names.test(addedLines([x]))) a.owner = x.owner;
+    }
+  }
+  for (let pass = 0, moved = true; moved && pass < added.length; pass++) {
+    moved = false;
+    for (const a of added) {
+      if (!a.names) continue;
+      for (const b of added) {
+        if (b !== a && b.owner < a.owner && a.names.test(b.text)) {
+          a.owner = b.owner;
+          moved = true;
+        }
+      }
+    }
+  }
+  for (const a of added) for (const x of a.o.hunks) x.owner = a.owner;
+}
+
+const under = (file, dir) => file === dir || String(file || '').startsWith(`${dir}/`);
+
 function commitLike(root, original, tree, parent) {
   const [name, email, date, message] = git(root, ['log', '-1', '--format=%an%x00%ae%x00%ad%x00%B', original]).split('\0');
   return git(root, ['commit-tree', tree, '-p', parent, '-m', message.replace(/\n+$/, '')],
@@ -153,8 +213,11 @@ function stageAll({ root, base, branch, parts }) {
   return `STAGED_ALL ${git(root, ['diff', '--cached', '--name-only', 'HEAD']).split('\n').filter(Boolean).length}`;
 }
 
-function splitFixups({ root, base, branch, parts }) {
+function splitFixups({ root, base, branch, parts, take = [] }) {
   parts = Number(parts);
+  const takes = take.map((t) => ({ path: String(t.path || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, ''), part: Number(t.part) }));
+  const bad = takes.find((t) => !t.path || !(Number.isInteger(t.part) && t.part >= 1 && t.part <= parts));
+  if (bad) return `FIXUPS_KEPT --take=<path>:<part> takes a path of the project and a part 1..${parts} (got ${bad.path || '?'}:${bad.part})`;
   const p = partCommits(root, base, branch, parts);
   if (p.missing) return `FIXUPS_KEPT no branch ${branch}-part-${p.missing} on ${base}`;
   const { bySha, byPart, start } = p;
@@ -163,7 +226,7 @@ function splitFixups({ root, base, branch, parts }) {
   // exactly the fixes over that commit.
   if (tryGit(root, ['symbolic-ref', '-q', 'HEAD']) !== lastRef) git(root, ['symbolic-ref', 'HEAD', lastRef]);
   git(root, ['add', '-A']);
-  if (!git(root, ['diff', '--cached', '--name-only']).trim()) return 'NOTHING_STAGED';
+  if (!takes.length && !git(root, ['diff', '--cached', '--name-only']).trim()) return 'NOTHING_STAGED';
   const tip = byPart.get(parts);
   const ctx = { parts, bySha, tip, start };
   const target = git(root, ['write-tree']).trim();
@@ -173,6 +236,20 @@ function splitFixups({ root, base, branch, parts }) {
   const owned = files.map(f => ({ f, hunks: splitHunks(f).map(h => ({ h, owner: ownerOf(root, f, h, ctx) })),
     // A change without hunks (a mode, a binary) goes whole with the file's latest part.
     whole: f.hunks.length ? null : ownerOf(root, f, { start: 1, count: 0 }, ctx) }));
+  placeNewFiles(owned, parts);
+  // A path a --take gives to one part is written whole, from the base or from the feature: its
+  // hunks are not distributed.
+  for (let i = owned.length - 1; i >= 0; i--) {
+    const file = owned[i].f.file || owned[i].f.path;
+    if (takes.some((t) => under(file, t.path))) owned.splice(i, 1);
+  }
+  const entriesOf = (tree, dir) => git(root, ['ls-tree', '-r', tree, '--', dir]).split('\n').filter(Boolean);
+  let takenFiles = 0;
+  for (const t of takes) {
+    const files = new Set([...entriesOf(start, t.path), ...entriesOf(target, t.path)].map((l) => l.split('\t')[1]));
+    if (!files.size) return `FIXUPS_KEPT --take=${t.path}:${t.part}: neither the base nor the feature has that path`;
+    takenFiles += files.size;
+  }
   const counts = {};
   for (const o of owned) {
     for (const { owner } of o.hunks) counts[owner] = (counts[owner] || 0) + 1;
@@ -194,7 +271,8 @@ function splitFixups({ root, base, branch, parts }) {
           patch.push(...o.f.header);
           let shift = 0;
           for (const { h } of mine) {
-            const at = mapLine(root, commit, tip, o.f.file, h.start, !h.count);
+            // A new file starts at line 0 in every part that gets it.
+            const at = o.f.added ? 0 : mapLine(root, commit, tip, o.f.file, h.start, !h.count);
             if (at == null) throw new Error(`a fix to ${o.f.file}:${h.start} has no place in part ${n}`);
             const plus = h.body.filter(l => l[0] === '+').length;
             const newAt = (h.count ? at : at + 1) + shift - (plus ? 0 : 1);
@@ -210,6 +288,12 @@ function splitFixups({ root, base, branch, parts }) {
           fs.writeFileSync(file, `${patch.join('\n')}\n`);
           git(root, ['apply', '--cached', '--unidiff-zero', '--whitespace=nowarn', file], env);
         }
+        for (const t of takes) {
+          // -f: this index is the part's own, and differs from HEAD and the working tree by design.
+          git(root, ['rm', '-r', '-q', '-f', '--cached', '--ignore-unmatch', '--', t.path], env);
+          const entries = entriesOf(n < t.part ? start : target, t.path);
+          if (entries.length) git(root, ['update-index', '--index-info'], env, `${entries.join('\n')}\n`);
+        }
         tree = git(root, ['write-tree'], env).trim();
       }
       // The part's own message and author: the fix is amended into it.
@@ -217,9 +301,11 @@ function splitFixups({ root, base, branch, parts }) {
       rebuilt.push(parent);
     }
     // Only now is anything moved: up to here a failure leaves every ref and the index untouched.
+    // A re-split keeps the tips it replaces, one ref per part.
+    if (takes.length) for (let n = 1; n <= parts; n++) git(root, ['update-ref', `refs/doh/split-backup/${branch}-part-${n}`, byPart.get(n)]);
     git(root, ['reset', '-q', '--soft', rebuilt[parts - 1]]);
     for (let n = 1; n < parts; n++) git(root, ['branch', '-f', `${branch}-part-${n}`, rebuilt[n - 1]]);
-    return `FIXUPS_APPLIED ${JSON.stringify(counts)}`;
+    return `FIXUPS_APPLIED ${JSON.stringify(takes.length ? { ...counts, taken: takenFiles } : counts)}`;
   } catch (e) {
     return `FIXUPS_KEPT ${String(e.stderr || e.message).trim().split('\n')[0]}`;
   } finally {
@@ -227,10 +313,10 @@ function splitFixups({ root, base, branch, parts }) {
   }
 }
 
-module.exports = { splitFixups, stageAll };
+module.exports = { splitFixups, stageAll, placeNewFiles, referenceName };
 
 if (require.main === module) {
-  const opts = {};
+  const opts = { take: [] };
   let all = false;
   for (const arg of process.argv.slice(2)) {
     if (arg === '--stage-all') { all = true; continue; }
@@ -240,6 +326,10 @@ if (require.main === module) {
     else if (m[1] === 'base') opts.base = m[2];
     else if (m[1] === 'branch') opts.branch = m[2];
     else if (m[1] === 'parts') opts.parts = Number(m[2]);
+    else if (m[1] === 'take') {
+      const at = m[2].lastIndexOf(':');
+      opts.take.push({ path: m[2].slice(0, at), part: Number(m[2].slice(at + 1)) });
+    }
   }
   console.log(all ? stageAll(opts) : splitFixups(opts));
 }

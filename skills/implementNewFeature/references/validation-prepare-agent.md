@@ -20,8 +20,8 @@ Session dir: `{{SESSION}}` | Task: `{{TASK_ID}}` | Working dir: `{{ROOT}}` | Bas
 
 `{{ROOT}}` is this task's working directory: a `git worktree` of the repository that is this
 task's alone. Read, write, install, test and `git add` ONLY inside `{{ROOT}}`. `{{PROJECT}}` is
-named above only so you can recognise the repository — never write there, and never assume the
-two are the same path.
+named above only so you can recognise the repository — never write there (`environment.cjs` keeps
+the user's answers in its `.claude/doh/`), and never assume the two are the same path.
 
 ## What you leave behind (the hand-over)
 
@@ -80,17 +80,22 @@ project has one — it names the dev-server command and the backends outright) �
 the main checkout has and the worktree may lack counts, so pass `--project` — and probe every
 backend base URL the app proxies to:
 
-    node "{{SKILL_DIR}}/scripts/e2e-preflight.cjs" --root="{{ROOT}}" --project="{{PROJECT}}" --url=<each backend base URL> --fix
+    node "{{SKILL_DIR}}/scripts/e2e-preflight.cjs" --root="{{ROOT}}" --project="{{PROJECT}}" --task-dir="{{SESSION}}" --url=<each backend base URL> --fix
 
-`PREFLIGHT_OK` → go on. Any `unreachable <url>` line → STOP: POST
+`PREFLIGHT_OK` → go on; a `KNOWN_DOWN <url> (<why>)` line under it is a URL the user already said
+will not answer — POST it as a `logEntry` and never ask about it. Any `unreachable <url>` line →
+STOP: POST
 `{"taskId":"{{TASK_ID}}","step":5,"currentOperation":"Waiting for the backend","logEntry":"Backend <url> does not answer"}`
 and end your turn with a question, in {{LANGUAGE}}, that names the URL, what answered (refused,
 timeout) and what usually brings it up — the project's backend start command or container, the
-VPN, the remote host — with the single option "the backend answers now — check again". When the
-answer arrives, probe again: still unreachable → ask again (`backend2`, …), as often as it takes —
-no limit, and never a way around it. A backend that does not answer is NEVER mocked as a whole and
-never skipped: a suite against a faked API proves nothing about the feature. Only the user ending
-the step ("give up") ends this wait, with your error JSON. Once it answers, missing single endpoints
+VPN, the remote host — with three options: "the backend answers now — check again", "it will not
+answer — go on without it", "it never answers here — go on, and do not ask again". Check again →
+probe again: still unreachable → ask again (`backend2`, …), as often as it takes. Go on (those
+words or the user's own to that effect) → record it, then go on without probing that URL again:
+`node "{{SKILL_DIR}}/scripts/environment.cjs" backend-down --task-dir="{{SESSION}}" --url=<url> "--why=<the user's words>"`,
+plus `--project="{{PROJECT}}"` for "do not ask again" → `BACKEND_DOWN_RECORDED`. A backend that
+does not answer is NEVER mocked as a whole: a suite against a faked API proves nothing about the
+feature. "Give up" ends the step with your error JSON. Once it answers, missing single endpoints
 are a different matter: see "Mocks".
 
 ## Two browsers, two jobs
@@ -104,13 +109,22 @@ are a different matter: see "Mocks".
 
 Entry: invoke the `claude-in-chrome` skill if it is listed, then load EVERY tool this step uses in
 ONE call — `ToolSearch` with
-`select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__tabs_create_mcp,mcp__claude-in-chrome__tabs_close_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__read_page,mcp__claude-in-chrome__find,mcp__claude-in-chrome__get_page_text,mcp__claude-in-chrome__javascript_tool,mcp__claude-in-chrome__computer,mcp__claude-in-chrome__read_console_messages,mcp__claude-in-chrome__read_network_requests,mcp__claude-in-chrome__resize_window`.
+`select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__tabs_create_mcp,mcp__claude-in-chrome__tabs_close_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__read_page,mcp__claude-in-chrome__find,mcp__claude-in-chrome__get_page_text,mcp__claude-in-chrome__javascript_tool,mcp__claude-in-chrome__computer,mcp__claude-in-chrome__read_console_messages,mcp__claude-in-chrome__read_network_requests,mcp__claude-in-chrome__resize_window,mcp__claude-in-chrome__list_connected_browsers,mcp__claude-in-chrome__select_browser`.
 One call, now: a second load later, with a grown context, can cost that whole context again.
 
 Then prove it drives Chrome — right after the backend gate, BEFORE the unit tests and the dev
 server, so a broken extension costs the user one wait at the start instead of a failed step at the
-end: `tabs_context_mcp`, then `tabs_create_mcp` + `navigate` to `about:blank`. If the tools never
-load, or either probe fails twice:
+end: `tabs_context_mcp`, then `tabs_create_mcp` + `navigate` to `about:blank`.
+
+More than one browser connected and none selected → the one the user picked before:
+`node "{{SKILL_DIR}}/scripts/environment.cjs" show --project="{{PROJECT}}"` → `ENVIRONMENT {…}`;
+its `browser.deviceId` among `list_connected_browsers` → `select_browser` it, no question. Else ask
+(`chrome1`, …) with one option per browser, by the names the list gives; after the answer, and
+whenever the user switches you to another one (the picked one cannot reach the app), keep it:
+`node "{{SKILL_DIR}}/scripts/environment.cjs" browser --project="{{PROJECT}}" --device-id=<id> "--name=<its name>"`.
+Write the selected `deviceId` into the context file's `## Pipeline`.
+
+If the tools never load, or either probe fails twice:
 
 1. Log it (`logEntry` = "Waiting for the Claude in Chrome extension") and ask the user through the
    question protocol, in {{LANGUAGE}}, naming exactly what to do — install/enable the Claude in
@@ -377,6 +391,7 @@ one message, shell commands that belong together in one call.
 {
   "devServer": { "command": "<the dev-server command, {port} where the port goes>", "port": 4317, "url": "http://localhost:{port}/<the app's base path>" },
   "backends": ["<each backend base URL the app proxies to>"],
+  "backendsDown": [{ "url": "http://172.20.2.104:8096", "why": "<the user's words>", "at": "<ISO time>" }],
   "extension": "on",
   "visual": "generated",
   "unit": { "related": "<the related-tests command you ran, {files} where the files go — empty when checks.json has the gate>", "full": "<the stack's own full-suite command — empty when the gate or package.json has one>" },
@@ -390,6 +405,8 @@ one message, shell commands that belong together in one call.
 ```
 
 - `{port}` is literal in `command` and `url`: whoever starts the app later fills it in.
+- `backendsDown`: what `environment.cjs backend-down` already wrote into this file — keep it as
+  it is; nothing recorded → leave the key out.
 - `visual`: `generated` when `{{SESSION}}/generated-mockups/manifest.json` exists (the states it
   lists are the baseline, and the ONLY one — they were approved by the user in step 3), `uploaded`
   when there is no manifest but `{{SESSION}}/mockups/` holds images, `none` otherwise. Unless it is
@@ -425,7 +442,8 @@ one message, shell commands that belong together in one call.
   when the project has a gate config, the same without `--changed-since` when package.json has the
   script, or the stack's own runner as `--command`), pre-existing failures left alone, and every
   failure the task caused that the verify agent has to fix.
-- `## Pipeline` — `Final review: on|off`, whether the extension is available, the visual baseline.
+- `## Pipeline` — `Final review: on|off`, whether the extension is available and the browser's
+  `deviceId`, the visual baseline.
 - `## Pitfalls` — whatever cost you a retry: a clock the app reads, a debounce, an animation, a
   list that renders in two passes.
 

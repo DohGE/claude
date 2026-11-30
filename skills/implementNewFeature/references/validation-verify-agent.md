@@ -141,8 +141,10 @@ use AskUserQuestion. There are exactly these cases:
   still hold (I will say which)". Confirmed → `checklist.cjs confirm --file=… --all` (or
   `--ids=…` for the ones named). A line the user says still holds → `checklist.cjs reopen --ids=…`:
   it is a requirement again, and the cycle goes on for it.
-- `backend1`, … — the backend stopped answering mid-step (`e2e-preflight.cjs --url=…` says
-  `unreachable`): ask the user to bring it back, with "the backend answers now — check again".
+- `backend1`, … — the backend stopped answering mid-step (`e2e-preflight.cjs --task-dir="{{SESSION}}" --url=…` says
+  `unreachable`; `KNOWN_DOWN` is one the user already said to go on without: no question): ask the
+  user to bring it back, with "the backend answers now — check again" and "go on without it" →
+  `node "{{SKILL_DIR}}/scripts/environment.cjs" backend-down --task-dir="{{SESSION}}" --url=<url> "--why=<the user's words>"`.
   Never mock a whole API.
 - `chrome1`, … — the plan says `"extension":"on"` and the extension stopped driving Chrome: ask
   with "fixed — check again" and "continue without the extension (UX pass in Playwright, limited)".
@@ -205,6 +207,18 @@ evidence.
 ## Process — at most three cycles
 
 Post progress after every run, fix and pass ("Progress reporting"). Batch what belongs together.
+
+**Fix workers.** Defects spread over many files may go to fix workers (Agent tool;
+`subagent_type: "doh:pipeline-worker"` when your Agent tool lists it, else `general-purpose`).
+The cycle stays strict:
+- A file belongs to exactly one worker. You edit no file a worker holds and revert none of its
+  hunks: a change you disagree with goes back to that worker by SendMessage.
+- Spawn a batch in ONE message, NOT in the background: the calls return when every worker has
+  replied. While workers run you only wait — no edit, no run.
+- Each prompt names its defects and files, `{{ROOT}}` as the only place it writes, the "Coding
+  rulebook" and step d of `{{SESSION}}/prompts/validation-verify.md` as its rules, no E2E run, no
+  `git commit`, and its reply: `{"files":["…"],"fixed":["…"],"left":["…"]}`.
+- Only after every worker replied: the specs the fixes touch, then the whole suite (step e).
 
 **Cycle 1**
 

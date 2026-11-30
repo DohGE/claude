@@ -8,7 +8,8 @@ const bundle = require('./review-bundle.cjs');
 
 // The Workflow script (skills/codeReview/workflows/review-windows.js) is plain JavaScript run by
 // the Workflow tool with agent/parallel/phase/log/args in scope; here it runs with stubs.
-const source = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'review-windows.js'), 'utf8');
+// A checkout with core.autocrlf has the script in CRLF: the tool reads it either way.
+const source = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'review-windows.js'), 'utf8').replace(/\r\n/g, '\n');
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 const body = source.replace('export const meta =', 'const meta =');
 
@@ -37,9 +38,18 @@ test('the workflow script declares its meta as a pure literal', () => {
   assert.match(meta[1], /title: 'Cross-file'/);
 });
 
+// Claude Code shows a workflow script for approval and refuses one too long to show: the per-run
+// copy with the run's args written into it (15,153 characters) could not be approved four times
+// in a row (2026-11-17). The run's data comes in `args`; the script is the same on every run.
+test('the workflow script is short enough to approve and carries no run data', () => {
+  assert.ok(source.length < 8000, `${source.length} characters`);
+  assert.doesNotMatch(source, /const baked\b/, 'no line a run writes its args into');
+});
+
 test('the workflow walks the windows side by side, each with its own setting, then the cross-file pass', async () => {
-  const args = { dir: 'w', lanes: 2, windows: [['1-4', '', ''], ['5-8', 'sonnet', 'medium'], ['9-9', '', '']], cross: { model: '', effort: 'high' } };
-  const { result, calls, most } = await runWorkflow(args, (prompt) => (prompt.includes('cross-file') ? 'CROSS DONE' : `WINDOW DONE ${prompt}`));
+  const args = { lanes: 2, targets: [{ dir: 'w', windows: [['1-4', '', ''], ['5-8', 'sonnet', 'medium'], ['9-9', '', '']], cross: { model: '', effort: 'high' } }] };
+  const { result: run, calls, most } = await runWorkflow(args, (prompt) => (prompt.includes('cross-file') ? 'CROSS DONE' : `WINDOW DONE ${prompt}`));
+  const result = run.targets[0];
   assert.strictEqual(most, 2, 'two lanes');
   const prompts = calls.map((c) => c.prompt);
   assert.deepStrictEqual(prompts.slice(0, 3).sort(), [1, 2, 3].map((k) => `Read w/${bundle.windowBriefName(k)} and follow it.`).sort(), 'the briefs review-context.cjs writes');
@@ -80,32 +90,26 @@ test('a target whose window stops twice holds back its own cross-file pass only'
 });
 
 test('a stopped window is started once more; one that stops twice holds the cross-file pass back', async () => {
-  const args = { dir: 'w', lanes: 3, windows: [['1-2', '', ''], ['3-4', '', '']], cross: {} };
+  const args = { lanes: 3, targets: [{ dir: 'w', windows: [['1-2', '', ''], ['3-4', '', '']], cross: {} }] };
   const flaky = await runWorkflow(args, (prompt, attempt) => (prompt.includes('window01') && attempt === 1 ? 'WINDOW STOPPED 1: refused' : 'WINDOW DONE x'));
-  assert.deepStrictEqual(flaky.result.failed, []);
+  assert.deepStrictEqual(flaky.result.targets[0].failed, []);
   assert.strictEqual(flaky.calls.filter((c) => c.prompt.includes('window01')).length, 2);
   const broken = await runWorkflow(args, (prompt) => (prompt.includes('window02') ? 'WINDOW STOPPED 3: refused' : 'WINDOW DONE x'));
-  assert.deepStrictEqual(broken.result.failed, [2]);
-  assert.strictEqual(broken.result.cross, null);
+  assert.deepStrictEqual(broken.result.targets[0].failed, [2]);
+  assert.strictEqual(broken.result.targets[0].cross, null);
   assert.ok(!broken.calls.some((c) => c.prompt.includes('cross-file')));
 });
 
-test('the cross-file pass goes to its own agent, and the run folder\'s copy walks with the args written into it', async () => {
-  const baked = { dir: 'w', lanes: 1, windows: [['1-2', '', '']], cross: { model: '', effort: '' } };
-  const copy = body.replace(/^const baked = null$/m, `const baked = ${JSON.stringify(baked)}`);
-  assert.notStrictEqual(copy, body, 'the script has the line review-context.cjs writes the args into');
-  const calls = [];
-  const agent = async (prompt, options) => {
-    calls.push({ prompt, options });
-    return prompt.includes('cross-file') ? 'CROSS DONE' : 'WINDOW DONE 1-2';
-  };
-  const parallel = (thunks) => Promise.all(thunks.map((thunk) => thunk()));
-  const result = await new AsyncFunction('agent', 'parallel', 'phase', 'log', 'args', copy)(agent, parallel, () => {}, () => {}, undefined);
+test('the cross-file pass goes to its own agent; without args the run walks nothing', async () => {
+  const args = { lanes: 1, targets: [{ dir: 'w', windows: [['1-2', '', '']], cross: { model: '', effort: '' } }] };
+  const { result, calls } = await runWorkflow(args, (prompt) => (prompt.includes('cross-file') ? 'CROSS DONE' : 'WINDOW DONE 1-2'));
   assert.deepStrictEqual(calls.map((c) => [c.prompt, c.options.agentType]), [
     ['Read w/window01.md and follow it.', 'doh:codereview-walker'],
     ['Read w/cross-file.brief.md and follow it.', 'doh:codereview-cross'],
   ]);
-  assert.strictEqual(result.cross, 'CROSS DONE');
+  assert.strictEqual(result.targets[0].cross, 'CROSS DONE');
+  const none = await runWorkflow(undefined, () => 'WINDOW DONE x');
+  assert.deepStrictEqual([none.calls, none.result], [[], { targets: [] }]);
 });
 
 test('a window carrying verdicts from an earlier part of the stack starts after the window that walks them', async () => {
@@ -155,15 +159,17 @@ test('the windows of the target with the longer cross-file pass go first, so the
 });
 
 test('the first batch of a window rides in the message that reads its brief; a walker started again reads the brief alone', async () => {
-  const first = ['w/01-a.ts.bundle.md (Read: offset 1, limit 10; offset 11)', 'w/01-a.ts'];
-  const args = { dir: 'w', lanes: 1, windows: [['1-2', '', '']], firsts: [first], cross: {} };
+  // A Read inside the target's folder comes relative to it, which keeps the args the call carries short.
+  const first = ['01-a.ts.bundle.md (Read: offset 1, limit 10; offset 11)', 'C:/repo/src/a.ts', '/repo/src/b.ts'];
+  const args = { lanes: 1, targets: [{ dir: 'C:/run/a/raport.work/', windows: [['1-2', '', '']], firsts: [first], cross: {} }] };
   const { result, calls } = await runWorkflow(args, (prompt) => (prompt.includes('cross-file') ? 'CROSS DONE' : prompt.includes('first batch') ? 'WINDOW STOPPED 1: refused' : 'WINDOW DONE 1-2'));
   assert.deepStrictEqual(calls.map((c) => c.prompt), [
-    `Read w/window01.md and follow it. In the same message Read its first batch too:\n- ${first[0]}\n- ${first[1]}`,
-    'Read w/window01.md and follow it.',
-    'Read w/cross-file.brief.md and follow it.',
+    `Read C:/run/a/raport.work/window01.md and follow it. In the same message Read its first batch too:\n- C:/run/a/raport.work/${first[0]}\n- ${first[1]}\n- ${first[2]}`,
+    'Read C:/run/a/raport.work/window01.md and follow it.',
+    'Read C:/run/a/raport.work/cross-file.brief.md and follow it.',
   ]);
-  assert.deepStrictEqual([result.walked, result.windows, result.failed], [1, [], []]);
+  const t = result.targets[0];
+  assert.deepStrictEqual([t.dir, t.walked, t.windows, t.failed], ['C:/run/a/raport.work', 1, [], []]);
 });
 
 test('the run hands back the command that assembles it and, of its windows, only the ones that are not done', async () => {
@@ -173,8 +179,8 @@ test('the run hands back the command that assembles it and, of its windows, only
     targets: [{ dir: 'a', walked: 1, windows: [{ window: 2, files: '3-4', reply: 'WINDOW STOPPED 3: refused' }], failed: [2], cross: null }],
     next: 'node check-part.cjs --assemble-all',
   });
-  const plain = await runWorkflow({ dir: 'w', lanes: 1, windows: [['1-2', '', '']], cross: {} }, (prompt) => (prompt.includes('cross-file') ? 'CROSS DONE' : 'WINDOW DONE 1-2'));
-  assert.deepStrictEqual(plain.result, { walked: 1, windows: [], failed: [], cross: 'CROSS DONE' }, 'no command given, none handed back');
+  const plain = await runWorkflow({ lanes: 1, targets: [{ dir: 'w', windows: [['1-2', '', '']], cross: {} }] }, (prompt) => (prompt.includes('cross-file') ? 'CROSS DONE' : 'WINDOW DONE 1-2'));
+  assert.deepStrictEqual(plain.result, { targets: [{ dir: 'w', walked: 1, windows: [], failed: [], cross: 'CROSS DONE' }] }, 'no command given, none handed back');
 });
 
 test('a target with a gaps step closes its open items before its cross-file pass', async () => {

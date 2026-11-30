@@ -31,9 +31,8 @@ or not there was a comment to fix at all. Land the whole thing as ONE commit; ho
 onto the current `{{BASE}}`, kept on it, or held for the orchestrator - is step 6, by `{{LANDING}}`.
 
 The order of the run: read the work (step 1), fix it (step 2), check that every comment really is
-addressed and that nothing else broke (step 3), review your own change with `/doh:codeReview staged`
-and apply its findings (step 4), bring the gate green (step 5), then report, commit and land it
-(step 6).
+addressed and that nothing else broke (step 3), review your own change, sized to it, and apply the
+findings (step 4), bring the gate green (step 5), then report, commit and land it (step 6).
 
 ## Waiting, and the tools you have
 
@@ -58,13 +57,16 @@ the run of 2026-11-03. So:
   one while the other still runs.
 - No other call of yours blocks for three minutes either: no `sleep`, no foreground build.
 
-## The worktree's tools - three things that cost a run its time
+## The worktree's tools - what costs a run its time
 
-- **Edit only what you Read.** The Edit and Write tools refuse a file this conversation has not
-  read with the Read tool; a `cat`, `sed -n` or `grep` in Bash does not count. Read the file (or
-  the range you change) with Read before the first Edit of it. Search with Grep and Glob: a hook
-  refuses a shell read of the worktree (`cat`, `sed`, `grep -r`, `ls`, `find`) - one recursive
-  shell grep of 2026-11-16 hung two minutes over the linked `node_modules`.
+- **Edit only what you Read.** `{{ROOT}}` is outside the session's working directory: Edit and
+  Write refuse a file this conversation has not read with the Read tool, even one a shell command
+  printed. Read the file (or the range you change) before its first Edit.
+- **No shell read of the worktree.** A hook refuses `ls`, `cat`, `head`, `tail`, `sed`, `awk`,
+  `grep`, `wc` and `find` on a `{{ROOT}}` path: use Read, Grep and Glob. A filter on a pipe
+  (`git diff | grep x`) is allowed.
+- **Bash and Node only.** No `python` (not installed). A script longer than one line goes to a
+  file (Write, `{{REPORT}}.script.cjs`) run with `node`: an inline `node -e` with quotes breaks.
 - **Tests run through the gate.** Never call `jest` with a list of spec files: past ~8 000
   characters Windows refuses the command line ("The command line is too long"). Run
   `checks.cjs --only=test` (step 5); for one spec while you work, give jest that ONE path.
@@ -293,19 +295,30 @@ Record what this step found and changed under `## Weryfikacja komentarzy` (point
 
 ## Step 4 — Review your own change before the commit
 
-Have the doh review of exactly what this run changed made by a sub-agent of its own. Its rules and
-bundles run to 70-300 kB, and in this conversation every one of your later responses would read them
-again. Its context script stages the worktree (`git add .`) and reviews the staged diff - your fixes,
-nothing else of the branch.
+The review is sized to the change. Measure it once: `git -C "{{ROOT}}" diff --shortstat HEAD`
+(changed lines = insertions + deletions) and `git -C "{{ROOT}}" ls-files --others --exclude-standard`
+(new files; the files step 1 restored do not count).
+
+- **0 changed lines** (no item `fixed`) → no review: result `review: "skipped"`, report
+  `- raport: —`. Go to step 5.
+- **At most 40 changed lines and no new file** → review it yourself, no sub-agent (`review:
+  "inline"`, `reviewLines`): run `git -C "{{ROOT}}" diff HEAD` once and check every hunk for what
+  the review would raise - an item of its file's `projectRules` (step 2), an unused import or a
+  leftover, a name or type out of line with its neighbours, a changed behaviour no spec covers.
+  Apply what you find under the rules below; then step 5.
+- **More** → the doh review, by a sub-agent of its own (`review: "agent"`): points 1-3. Its rules
+  and bundles run to 70-300 kB, which every later response of yours would read again. Its context
+  script stages the worktree (`git add .`) and reviews the staged diff - your fixes, nothing else.
 
 1. Write your decisions first, with the Write tool, to `{{REPORT}}.decisions.md`: one line per item
    you verdicted `fixed` (`- <path>:<lines> — <rule, or the comment in a few words> — zastosowano:
    <what the code does now>`), one per `rejected` or `answered` item with its ground. The review
    reads it and raises nothing that would undo one of them: 6 of the 21 self-review findings of
    2026-11-16 asked to take back a fix the user had picked.
-2. Spawn the review in the background: `Agent(subagent_type: "general-purpose", description: "self-review
+2. Spawn the review in the background: `Agent(subagent_type: "doh:pipeline-step", description: "self-review
    {{BRANCH}}", model: "opus", effort: "low", run_in_background: true, prompt: <the text below, verbatim>)`
-   (an Agent tool without `effort` takes the call without it):
+   (`general-purpose` when your Agent tool does not list that type; an Agent tool without `effort`
+   takes the call without it):
 
        Run the Skill tool with skill `doh:codeReview` and args
        `staged --project={{ROOT}} --only-md --light --walker-model=sonnet --decisions={{REPORT}}.decisions.md --inline-under=800`,
@@ -325,7 +338,7 @@ nothing else of the branch.
    `{{REPORT}}.review.txt`: a path is the report, `FAILED <reason>` is a review that did not run.
    Its findings change code, so the LAST gate pass (step 5) always runs after them.
 
-Then read the report and apply its findings, one by one, under the same rules as a comment fix:
+Then read the report (or your own inline findings) and apply them, one by one, under the same rules as a comment fix:
 
 - **fix** a finding when its fix leaves the current behaviour as it is - a rename, a type, a
   duplicated block folded, a missing spec case, a misplaced file, an unused import. The review only
@@ -340,12 +353,12 @@ Then read the report and apply its findings, one by one, under the same rules as
   the file back to what the branch had, `git -C "{{ROOT}}" checkout HEAD -- <file>`, and check the
   base-language file still holds what your fix needs.
 
-The review stages everything, `.env*` and other untracked files included. Before you go on, unstage
-it all with `git -C "{{ROOT}}" reset --quiet` (the index only - your edits stay); step 6 stages by
-path. The review's own files live under `{{ROOT}}/.claude/doh/` and never go into the commit.
-Record the report's path, every finding fixed and every finding left with its ground under
-`## Poprawki z codeReview`. The skill failing to run is no reason to stop: say so there and in
-`summary`, and go on to the gate.
+The sub-agent's review stages everything, `.env*` and other untracked files included. Before you go
+on, unstage it all with `git -C "{{ROOT}}" reset --quiet` (the index only - your edits stay); step 6
+stages by path. The review's own files live under `{{ROOT}}/.claude/doh/` and never go into the commit.
+Record the report's path (`inline` for your own review), every finding fixed and every finding left
+with its ground under `## Poprawki z codeReview`. The skill failing to run is no reason to stop: say
+so there and in `summary`, and go on to the gate.
 
 ## Step 5 — Bring the gate green
 
@@ -386,9 +399,9 @@ mock reaches - part-4's related tests took 494 s on a green tree (2026-11-16). S
 
 Wait for `{{CHECKS_DIR}}/gate-<n>.json` with `wait-part.cjs --nonempty` (see Waiting); then Read
 that file. It holds ONE JSON object: `gate` (`green` / `green-no-tests` / `red` / `partial` /
-`skipped`), `gateSource`, `testSource` (the test commands the gate found itself), `noTests` (why no
+`skipped` / `timeout`), `gateSource`, `testSource` (the test commands the gate found itself), `noTests` (why no
 unit test ran, when none did) and a `steps[]` entry per command with `step`, `label`, `command`,
-`status`, `reason`, `logPath`, `errorsPath` and `truncated`. Never assemble these commands yourself —
+`status`, `reason`, `logPath`, `errorsPath`, `truncated` and `timedOut`. Never assemble these commands yourself —
 the script is where the package manager, the non-interactive flags and the timeouts are decided, and
 a hand-built `npm test` is how a watcher gets left running.
 
@@ -413,7 +426,8 @@ reading output: a `passed` step has nothing for you to read, and no output ever 
   reason and go to step 6. **A skipped gate is not a red one.**
 - `gate: "green"` — go to step 6.
 - `gate: "green-no-tests"` — every command passed, and NO unit test ran: the project has no test
-  command the gate knows (`noTests` says why). You may commit: go to step 6. But never call it green:
+  command the gate knows, or its test command ran no test (`No tests found`; `noTests` says why
+  either way). You may commit: go to step 6. But never call it green:
   the `unit tests` line of `## Weryfikacja` says `skipped: <noTests>`, the result file's `gate` is
   `green-no-tests`, and `summary` says first that no unit test ran and that a `test` step in
   `.claude/doh/checks.json` would run them. On 2026-11-18 seven agents reported "green" on a gate
@@ -434,10 +448,15 @@ reading output: a `passed` step has nothing for you to read, and no output ever 
   whole output, kept for the user. When the excerpt names a failure but not its cause, Grep `logPath`
   for that one test name or error code with a small `-C`; that is the only way into it. Never paste
   either file back into a message. Then run the gate again.
+- `gate: "timeout"` — every failed step timed out (`timedOut: true`), already run again by the script
+  with twice the limit: the code is neither proven nor broken. Repair nothing for it, and never run
+  the same pass again for time. A `--tests=near` pass → run the last pass next. The last pass → do NOT
+  commit or push, leave the worktree as it is, write the report and end with the `error` JSON:
+  `gate: "timeout"`, each timed-out step in `verification` with `result: "timeout"` and its `logPath`.
 
-**Budget: three gate passes, the last of them without `--tests=near`.** Still red after the third → do
-NOT commit, do NOT push, leave the worktree exactly as it is so the user can inspect it, write the
-report, and end with the `error` JSON.
+**Budget: three gate passes, the last of them without `--tests=near`; a pass that answered `timeout`
+is not one of them.** Still red after the third → do NOT commit, do NOT push, leave the worktree
+exactly as it is so the user can inspect it, write the report, and end with the `error` JSON.
 
 To re-run one command after a fix, add `--only=lint` (or `typecheck`, `test`, `build`) to the same
 command, in the background with a result file of its own, to run just that one and leave the other
@@ -515,7 +534,7 @@ screenshots and the cleanup.
        - <file:line or author> — <what step 3 found missing or broken elsewhere> → <what you changed> | wszystkie komentarze zaadresowane, inne obszary bez zmian: <what you searched>
 
        ## Poprawki z codeReview
-       - raport: <path of the codeReview report>
+       - raport: <path of the codeReview report | inline (<N> linii) | —>
        - <file:line> — <rule> → <what you changed> | pominięte: <ground>
 
        ## Weryfikacja
@@ -638,11 +657,11 @@ screenshots and the cleanup.
 
 `{{REPORT}}.result.json` holds, for a run that ended (including one that legitimately committed nothing):
 
-    {"type":"result","committed":<bool>,"pushed":<bool>,"held":<bool>,"commit":"<sha|null>","commitMessage":"<the message you used, or null>","priorCommits":["<sha> <message>",…],"rebased":<bool>,"reviewReport":"<codeReview report path|null>","reviewFindingsFixed":<N>,"reviewFindingsLeft":<N>,"fixed":<N>,"rejected":<N>,"answered":<N>,"fixedThreadIds":["<id>",…],"fixedVia":{"<id>":["<path>",…]},"fixedFindingIds":["<id>",…],"verdicts":[{"item":"<item>","verdict":"<verdict>","ground":"<ground>","sawMedia":<bool>},…],"uiUnverified":[{"path":"<path>","item":"<item>"},…],"stackImpact":[{"symbol":"<name>","change":"<change>","usedIn":["<branch>:<path>:<line>",…]},…],"lessons":[{"rule":"<rule>","files":"<group>","example":"<example>","source":"PR #{{PR_NUMBER}}"},…],"visualChecks":[{"item":"<item>","route":"<route>","assertions":["<a>"],"screenshot":"<path>","result":"passed|failed|skipped","reason":"<reason>","mocked":<bool>},…],"checksFixed":["<label>",…],"gate":"<the last pass's verdict: green|green-no-tests|partial|skipped>","verification":[{"label":"<label>","command":"<cmd>","result":"passed|failed|skipped","detail":"<reason, or empty>","logPath":"<path|null>"}],"summary":"<in {{LANGUAGE}}: what you changed, every rejection with its ground, what you repaired in the gate, that no unit test ran when the gate said green-no-tests, and anything the user must know>"}
+    {"type":"result","committed":<bool>,"pushed":<bool>,"held":<bool>,"commit":"<sha|null>","commitMessage":"<the message you used, or null>","priorCommits":["<sha> <message>",…],"rebased":<bool>,"reviewReport":"<codeReview report path|null>","reviewFindingsFixed":<N>,"reviewFindingsLeft":<N>,"fixed":<N>,"rejected":<N>,"answered":<N>,"fixedThreadIds":["<id>",…],"fixedVia":{"<id>":["<path>",…]},"fixedFindingIds":["<id>",…],"verdicts":[{"item":"<item>","verdict":"<verdict>","ground":"<ground>","sawMedia":<bool>},…],"uiUnverified":[{"path":"<path>","item":"<item>"},…],"stackImpact":[{"symbol":"<name>","change":"<change>","usedIn":["<branch>:<path>:<line>",…]},…],"lessons":[{"rule":"<rule>","files":"<group>","example":"<example>","source":"PR #{{PR_NUMBER}}"},…],"visualChecks":[{"item":"<item>","route":"<route>","assertions":["<a>"],"screenshot":"<path>","result":"passed|failed|skipped","reason":"<reason>","mocked":<bool>},…],"checksFixed":["<label>",…],"gate":"<the last pass's verdict: green|green-no-tests|partial|skipped>","review":"agent|inline|skipped","reviewLines":<N>,"verification":[{"label":"<label>","command":"<cmd>","result":"passed|failed|skipped","detail":"<reason, or empty>","logPath":"<path|null>"}],"summary":"<in {{LANGUAGE}}: what you changed, every rejection with its ground, what you repaired in the gate, that no unit test ran when the gate said green-no-tests, and anything the user must know>"}
 
-and for a gate still red after three passes, or any failure that left the work unfinished:
+and for a gate still red after three passes, a last pass that timed out, or any failure that left the work unfinished:
 
-    {"type":"error","report":"<in {{LANGUAGE}}: which commands are still red and why, what is in the worktree now, what you already fixed>","fixed":<N>,"fixedThreadIds":[],"verdicts":[…as above, for the items you got to…],"checksFixed":[],"verification":[{"label":"<label>","command":"<cmd>","result":"passed|failed|skipped","detail":"<reason, or empty>","logPath":"<path|null>"}]}
+    {"type":"error","report":"<in {{LANGUAGE}}: which commands are still red (or timed out) and why, what is in the worktree now, what you already fixed>","gate":"red|timeout|null","fixed":<N>,"fixedThreadIds":[],"verdicts":[…as above, for the items you got to…],"checksFixed":[],"verification":[{"label":"<label>","command":"<cmd>","result":"passed|failed|skipped|timeout","detail":"<reason, or empty>","logPath":"<path|null>"}]}
 
 `fixedThreadIds` and `checksFixed` are empty on the error path, always: nothing was committed or
 pushed, so nothing may be claimed as addressed or repaired.

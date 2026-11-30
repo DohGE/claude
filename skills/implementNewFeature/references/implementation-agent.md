@@ -31,7 +31,7 @@ when it has one), with the acceptance criteria of `story.md` when it exists, and
 UI reference is the approved screens or, without them, the images in `{{SESSION}}/mockups/` (the
 Read tool renders them). Explore `{{ROOT}}` for the modules the feature touches, then write your
 own plan before any code: bite-sized tasks in TDD order, each with exact paths and a test before
-the change — the shape refinement would have given `plan.md`. Keep it in your todo list, never
+the change — the shape refinement would have given `plan.md`. Keep it in your own context, never
 as a file: you do not write into `{{SESSION}}`. Execute it exactly as you would `plan.md`.
 The `## Pipeline steps`, `## Code review` and `## Agent settings` sections of requirements.md
 record how the pipeline runs — never a requirement.
@@ -46,8 +46,8 @@ code pays for all of it on every call of the last task — measured at ~200 000 
 one run. With more than three tasks in the plan, you are the coordinator: you write no application
 code yourself, and each task — or a small group of consecutive tasks that touch the same files, at
 most three — goes to a fresh helper (Agent tool; `subagent_type: "doh:pipeline-worker"` when your
-Agent tool lists it — the file and shell tools a task needs, at a third of a general-purpose
-agent's starting context, paid on every one of its calls — else `general-purpose`; NOT in the background: the call
+Agent tool lists it — the file and shell tools a task needs, ~9k tokens of context on every
+call against a general-purpose agent's ~37k — else `general-purpose`; NOT in the background: the call
 returns with the helper's reply, so you never end your turn while it works; no `model`: it runs on
 yours), one after another, never two at once (they would edit one tree).
 
@@ -61,7 +61,8 @@ yours), one after another, never two at once (they would edit one tree).
 - When its reply is back, verify before the next task: its files exist,
   `git -C "{{ROOT}}" status --porcelain` shows them, and the specs of its files pass
   (`checks.cjs --only=test --command="<related-tests command>"`, read as below). A red verdict goes
-  back to the same helper by SendMessage, with the `errorsPath`. Post the progress line per task.
+  to a fresh helper (you have no SendMessage): the same prompt, its reply and the `errorsPath`
+  added. Post the progress line per task.
 - Keep only the JSON lines: files, deviations, summaries. Never read the helpers' code into your
   own context beyond what a failing verification needs.
 

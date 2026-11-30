@@ -95,7 +95,7 @@ Without that tool, re-read the file or re-run the command with narrower output.
   `{"taskId":"T","step":N,"currentOperation":"Waiting for you","reopenGate":true}`: the panel
   stops claiming work, and a plan, story or mockup gate the user's feedback took off the screen
   comes back, since no revised one is coming (see "A send takes its gate off the screen").
-- Spawn sub-agents with the Agent tool in the BACKGROUND, on the model and effort step 1 asked for (see "Model and effort") — `subagent_type: "general-purpose"`, or `"doh:pipeline-worker"` where a step file names it and your Agent tool lists it; continue an existing one with SendMessage (its context is preserved) — unless it went cold ("Talking to a running agent").
+- Spawn sub-agents with the Agent tool in the BACKGROUND, as the type "Spawning a sub-agent" names and on the model and effort step 1 asked for (see "Model and effort"); continue an existing one with SendMessage (its context is preserved) — unless it went cold ("Talking to a running agent").
 - The pipeline NEVER commits in the target project, with one exception: the summary screen's "Create pull request", which the user presses (`references/steps/final-summary.md`, always through `finish-pr.cjs`), and the part commits of a split task (`references/steps/4-implementation.md`, "Split task"). Each task works on its own branch; stage its changes at the very end.
 - Nothing the pipeline writes carries a tool's attribution: no "Generated with Claude Code" line, no `Co-Authored-By` trailer, no robot emoji footer — not in a commit, a pull request description or a comment.
 - Update the stepper before and after every phase so the browser always reflects reality.
@@ -118,22 +118,21 @@ Hold this for T, and nothing more:
 Then loop until the user shuts the server down:
 
 1. Before ending ANY turn of the loop, run `node "<SKILL_DIR>/scripts/wait-answer.cjs" --port PORT --task T` with
-   the Bash tool's `run_in_background: true`, then end your turn. Never wait in the foreground: the
-   waiter's exit and each sub-agent's completion are what wake you, and a turn spent on an empty poll
-   re-reads the whole conversation for nothing. Starting it when one is already listening is safe —
-   the new one takes T over and the older one exits with `WAITER_SUPERSEDED`. Only ever through
-   `run_in_background`: never `&`, `nohup`, `Start-Process` or an output sent to `/dev/null` — a
-   waiter nobody reads would take the user's answers with it, so the script refuses to start
-   (exit code 2) when its output goes nowhere.
+   the Bash tool's `run_in_background: true`, then end your turn — unless a waiter of yours still
+   listens: it keeps T, and its exit brings you back here. The window:
+   - work of T runs (an agent, or a background script a step started) → no `--minutes`: a
+     50-minute keep-alive of your prompt cache;
+   - T waits for the user alone (question, gate, failure, final summary) → `--minutes 0`: no
+     deadline, ONE waiter, never renewed — a renewal after an hour re-writes your expired cache.
+   Never wait in the foreground: a turn spent on an empty poll re-reads the whole conversation.
+   A second waiter is safe — it takes T over, the older one exits with `WAITER_SUPERSEDED`. Only
+   ever through `run_in_background`: never `&`, `nohup`, `Start-Process` or output to `/dev/null`
+   — the script refuses (exit 2) when its output goes nowhere.
 2. The waiter exits → its exit code, in the notification, says which line it printed: `3` is
    `WAIT_TIMEOUT` and `4` is `WAITER_RUNNING` or `WAITER_SUPERSEDED` — act on those without reading
    the output; any other code → read its output lines (FIXED IDENTIFIERS, never translated):
    - `ANSWER <json>` — one per answer, in arrival order; act on each in that order, then back to 1.
-   - `WAIT_TIMEOUT` (exit 3) — 50 minutes passed with nothing: back to 1 (the new waiter is the
-     keep-alive). The second `WAIT_TIMEOUT` in a row while no agent of T runs — T waits for the
-     user, at a gate, a failure or its summary — gets a waiter with `--minutes 240` instead: an
-     idle user does not need the conversation's cache kept warm every 50 minutes, and the waiter
-     still wakes you the moment they answer.
+   - `WAIT_TIMEOUT` (exit 3) — 50 minutes passed with nothing: back to 1.
    - `WAITER_RUNNING <pid>` or `WAITER_SUPERSEDED` (exit 4) — another waiter of yours is listening:
      end your turn without a new one.
    - `ORCHESTRATOR_RUNNING <session>` — another session orchestrates T: tell the user, stop looping.
@@ -147,8 +146,9 @@ Then loop until the user shuts the server down:
    its pull request is open (`references/steps/final-summary.md`, point 8), then stop looping and
    end your turn. `{"kind":"summary","decision":"create_pr"}` → the pull request flow
    (`references/steps/final-summary.md`, "Create pull request"), then back to 1: the server stays up.
-5. Once T has had its final summary, a `WAIT_TIMEOUT` ends the loop instead: do not start
-   another waiter (`references/steps/final-summary.md`, point 7).
+5. T's final summary does not end the loop: its waiter (`--minutes 0`) stays armed for as long as
+   "Create pull request" or "Shut down server" can still be pressed — until `shutdown`,
+   `SERVER_GONE` or `TASK_GONE`.
 
 Answer kinds and where they belong: `step1` → step 1 (the first one starts T's pipeline, every
 later one is a revision); `answer` → the question T's agent asked; `decision` → the plan or story
@@ -171,12 +171,10 @@ absolute paths of images the user attached in steps 2, 3 and 8: the key is there
 is at least one, and then the text may be empty (see "Talking to a running agent"). An `answer`, a
 `decision`, a `mockup`, a `message` or a `delete` for a step the user stopped carries
 `afterStop: true` (see "Stopping a step"). Every
-one also carries `taskId`, always T's. Reading the wrong name yields `undefined`,
-and the run then forwards an empty answer to the agent instead of stopping.
+one also carries `taskId`, always T's.
 POST `/api/state` takes only the fields listed in its contract, and a body carrying any other name
 is answered `400 unknown field(s) <name> - expected one of …` with NOTHING applied. Read that as a
-typo in the body you just sent, never as a broken server: a mistyped field used to come back 200
-while the panel quietly stopped following the run.
+typo in the body you just sent, never as a broken server.
 
 **Which step a user is LOOKING at is never an event.** The stepper's tiles walk them back and forth
 over the steps a task has already reached, and the requirements form is one of those tiles. None of
@@ -241,7 +239,11 @@ included: a brief from an earlier attempt carries the settings of that attempt.
    message names the placeholder nobody filled, and the fix is the missing `--set`.
 
 2. **Spawn** with the Agent tool, `model` and `effort` as rendered (omit an empty one, and
-   `effort` when your Agent tool has no such parameter), prompt:
+   `effort` when your Agent tool has no such parameter), `subagent_type` each when your Agent tool
+   lists it, else `general-purpose` (~37k tokens of context on every call, against ~9k):
+   `doh:pipeline-step` for the implementation and review agents (steps 4, 6, 9: sub-agents and a
+   skill); `general-purpose` for step 5's prepare and verify agents (the browser);
+   `doh:pipeline-worker` for every other agent. Prompt:
 
        Your complete instructions are in the file <out>. Read it in full with the Read tool
        before doing anything else, then follow it exactly. It is already resolved: every path,
@@ -253,10 +255,9 @@ included: a brief from an earlier attempt carries the settings of that attempt.
    agent it takes over from — goes in that prompt, under its own heading, after the pointer. It
    never goes into the rendered file.
 
-**Never paste an agent file into a prompt yourself.** Reading it in and writing it back out costs
-that file twice per spawn, six times per pipeline and again on every retry — tens of thousands of
-tokens of the context this orchestrator exists to keep clean. The renderer also refuses a brief
-that still holds a placeholder; a hand-made one hands `{{ROOT}}` to the agent as if it were a path.
+**Never paste an agent file into a prompt yourself**: it costs the file twice per spawn and on
+every retry, in the context you keep clean, and a hand-made brief hands `{{ROOT}}` to the agent
+as if it were a path (the renderer refuses one that still holds a placeholder).
 
 ## Placeholders passed to every sub-agent
 
@@ -473,7 +474,7 @@ step 9, or step 5 when the final review is off).
   agent only for a red one, with the path it names.
 - **A split task's commands** are `split.commands` of `task-info.cjs`, spelled out with T's own
   paths: `stageAll` before the review agent of step 6 or 9 is spawned, `fixups` as each of steps
-  6, 5 and 9 ends, `partGate` before a part is committed in step 4, `verifyParts` once the last
+  6, 5 and 9 ends, `checkParts` right after a `fixups` of step 6 or 5 that applied something, `partGate` before a part is committed in step 4, `verifyParts` once the last
   step's fix-ups are in. Run them as given. They used to live in step 4's file alone, and a
   session that resumed a run at step 9 never read it.
 
@@ -662,7 +663,9 @@ never pays for the mockup protocol.
      hang off that one URL. When another run (or another program) holds 9999, it takes the next
      free port (10000, 10001, …) instead of failing. Tell the user the stepper is open at
      `http://127.0.0.1:<PORT>/`, and on any port but 9999 add that this browser's remembered
-     settings and credentials stay with the 9999 origin, so this form starts without them.
+     settings and credentials stay with the 9999 origin, so this form starts without them. In
+     the same message, once: keep the machine awake (no sleep, no hibernation) until the run
+     ends — a suspended machine stalls the run and times out its checks.
      PORT goes into every script call and every rendered brief of this run.
    - The launcher exits non-zero only when the server cannot listen at all: show its message
      and stop your turn there.
@@ -703,7 +706,8 @@ A run whose sessions were closed — terminals shut, the machine restarted — k
 3. Tell the user, in one short message, in the run's language (`language` of
    `/api/orchestrator`, point 1 of "Attach"): the stepper is at `http://127.0.0.1:<port>/`; each
    `launched` task with `launched: false` comes with its `command` to run in a terminal opened in
-   its `cwd`; `running` tasks already have a session and are left alone.
+   its `cwd`; `running` tasks already have a session and are left alone; keep the machine awake
+   until the run ends (Setup, point 4).
 4. `self` null → every task has a session: stop. Otherwise go on at "Attach" with `T` = `self`
    and `PORT` = `port` — never restart the server or write `models.json`: the run has both.
 
@@ -724,8 +728,10 @@ agents. Do this instead of Setup:
    and POST it as `language`). The server and `models.json` are the run's: start or write
    neither. No reply means the run is over — say so and stop. Load `SendMessage` and `TaskStop`
    now, in one `ToolSearch` call, when they are deferred (Setup, point 5).
-2. Take T over and drain what already waits for it, in the foreground:
-   `node "<SKILL_DIR>/scripts/wait-answer.cjs" --port PORT --task T --minutes 0`.
+2. Take T over and drain what already waits for it, in the foreground, with a six-second window
+   (`--minutes 0` would wait without a deadline):
+   `node "<SKILL_DIR>/scripts/wait-answer.cjs" --port PORT --task T --minutes 0.1`.
+   `WAIT_TIMEOUT` → nothing waited.
    `ORCHESTRATOR_RUNNING <session>` → another session still runs T: tell the user and stop.
    `TASK_GONE` → stop.
 3. Read T's entry of `/api/state` (its `branch` and `root` too) and go on from the first that fits:

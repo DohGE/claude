@@ -578,6 +578,12 @@ test('auto mode reviews the current branch against its detected base', (t) => {
   assert.match(patch, /^diff --git a\/config\/app\.json b\/config\/app\.json\n/, 'the file\'s own section of the patch');
   assert.match(patch, /^\+ {2}"a": 2$/m);
   assert.doesNotMatch(patch, /src\/a\.ts/, 'and no other file\'s');
+  // A short diff rides in the bundle: the file costs a Read less, and the diff file stays for the rest.
+  assert.strictEqual(modified.diffInBundle, true);
+  const modifiedBundle = fs.readFileSync(modified.bundlePath, 'utf8');
+  assert.ok(modifiedBundle.includes(`\n## Diff\n\n\`\`\`diff\n${patch.replace(/\n$/, '')}\n\`\`\`\n`), modifiedBundle);
+  assert.match(modifiedBundle, /^- diff: w sekcji `## Diff` na końcu tej paczki/m);
+  assert.ok(!t0.start.includes(modified.diffPath) && t0.start.includes(modified.contentPath), t0.start.join('\n'));
   assert.deepStrictEqual(ctx.instructionsCatalog.map((e) => e.id), ['ts']);
   const numbered = fs.readFileSync(ctx.instructionsCatalog[0].numberedPath, 'utf8');
   assert.match(numbered, /^- ts#1: rule$/m, 'the reviewer reads a copy whose bullets carry their address');
@@ -827,7 +833,9 @@ test('a target too long for one conversation gets windows: a brief each, and a s
       // Nothing said otherwise, a window walks on sonnet at medium effort.
       windows: [['1-4', 'sonnet', 'medium'], ['5-8', 'sonnet', 'medium']],
       costs,
-      firsts: t0.windows.map((w) => w.first),
+      // A Read inside `dir` is named relative to it, which the script puts back: the conversation
+      // retypes the args. A folder review's content is the project's own file, named in full.
+      firsts: t0.windows.map((w) => w.first.map((read) => (read.startsWith(`${t0.workDir}/`) ? read.slice(t0.workDir.length + 1) : read))),
       // The cross-file pass keeps the session's model and effort, and names what it is estimated to write.
       cross: { model: '', effort: '', cost: 22000 },
       gaps: { model: 'sonnet', effort: 'medium' },
@@ -835,11 +843,10 @@ test('a target too long for one conversation gets windows: a brief each, and a s
   });
   const runDir = path.dirname(path.dirname(t0.reportPath)).replace(/\\/g, '/');
   assert.strictEqual(ctx.workflow.scriptPath, `${runDir}/review-windows.js`, 'inside the project, where the Workflow tool may read it');
-  // The skill's script with the run's args on its `baked` line, and nothing else changed.
-  const copied = fs.readFileSync(ctx.workflow.scriptPath, 'utf8').split(/\r?\n/);
-  const shipped = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'review-windows.js'), 'utf8').split(/\r?\n/);
-  assert.strictEqual(copied.length, shipped.length);
-  assert.deepStrictEqual(copied.filter((line, i) => line !== shipped[i]), [`const baked = ${JSON.stringify(workflowArgs(ctx))}`]);
+  // The skill's script byte for byte - the same text to approve on every run; the args go in the call.
+  const copied = fs.readFileSync(ctx.workflow.scriptPath, 'utf8');
+  assert.strictEqual(copied, fs.readFileSync(path.join(__dirname, '..', 'workflows', 'review-windows.js'), 'utf8'));
+  assert.ok(!copied.includes(t0.workDir), 'no run data in the script');
   assert.ok(!('workflow' in t0), 'one workflow for the run, not one per target');
   assert.ok(fs.existsSync(t0.crossBriefPath), 'the cross-file pass has a brief of its own');
   assert.strictEqual(settings.reportPath, t0.reportPath);
@@ -2355,12 +2362,8 @@ test('a lone mechanical file stays among its neighbours: no window of its own', 
   assert.ok(t0.windows.length > 1 && t0.windows.every((w) => w.files[1] > w.files[0]), JSON.stringify(t0.windows.map((w) => w.files)));
 });
 
-// The args the run's workflow walks with, as its copy of the script carries them.
-function workflowArgs(ctx) {
-  if (ctx.workflow.args) return ctx.workflow.args;
-  const line = fs.readFileSync(ctx.workflow.scriptPath, 'utf8').split(/\r?\n/).find((l) => l.startsWith('const baked = '));
-  return JSON.parse(line.slice('const baked = '.length));
-}
+// The args the run's workflow is called with.
+const workflowArgs = (ctx) => ctx.workflow.args;
 
 test('every windowed target of a run goes to one workflow, whose lanes the targets share', (t) => {
   const dir = makeRepo(t);
@@ -2372,8 +2375,8 @@ test('every windowed target of a run goes to one workflow, whose lanes the targe
   run(dir, ['checkout', '-q', 'main']);
   const ctx = rc.buildContext({ mode: 'branches', branches: 'feature/a;feature/b', project: dir, skillDir: makeSkillDir(t, [FACT_KIND]), now: new Date(2026, 6, 15, 17, 12) });
   assert.deepStrictEqual(ctx.errors, []);
-  // The run folder's copy of the script carries the args: the call names only its path.
-  assert.deepStrictEqual(Object.keys(ctx.workflow), ['scriptPath']);
+  // The call: the run folder's copy of the script, and the run's data as its args.
+  assert.deepStrictEqual(Object.keys(ctx.workflow), ['scriptPath', 'args']);
   assert.deepStrictEqual(workflowArgs(ctx).targets.map((x) => x.dir), ctx.targets.map((x) => x.workDir));
   assert.strictEqual(workflowArgs(ctx).lanes, 4, 'four windows of two targets, four lanes by default');
   assert.deepStrictEqual(ctx.targets.map((x) => x.parallel), [4, 4], 'the Agent tool dispatches as many at once');

@@ -156,10 +156,10 @@ small it looks — a changed condition, argument, operator, default, lifecycle h
      import), a symbol left unresolved by a removed import, an import still pointing at a file that
      moved, a public member renamed out from under its callers;
   2. **the change itself violates an instruction** — the new name breaks a naming rule; a renamed
-     component whose selector, folder name, file name and sibling files (`.html`, `.scss`, `.spec.ts`,
-     snapshot) were not renamed to match; a moved file now sitting in the wrong layer or outside its
-     canonical location; an import edge whose direction or form (barrel vs concrete path) now breaks
-     the architecture instruction; a reformat that leaves the file against the style rules.
+     component whose selector, folder, file name and sibling files were not renamed to match; a
+     moved file in the wrong layer or outside its canonical location; an import edge whose
+     direction or form (barrel vs concrete path) now breaks the architecture instruction; a
+     reformat that leaves the file against the style rules.
 - A renamed file's bundle (`status: R (dawniej …)`) says what its rename pair is and how its diff
   reads; a bundle that opens with `## Zmiana mechaniczna (wykryta przez skrypt)` is the script's
   finding that the WHOLE diff is mechanical, and says how to check it.
@@ -184,10 +184,9 @@ finding (the code is wrong), never a change that would make working code deviate
 indentation, line width and wrapping, line breaks inside calls/objects/arrays/templates, quote style,
 semicolons, trailing commas, spacing around operators/braces/attributes, blank-line count, and the
 physical placement of Angular template attributes or class lists. No finding of ANY severity is
-written about such a line, and no report ever says "run Prettier" or "format this" — the formatter
-settles it mechanically and a review comment about it is noise. Import ORDER stays reviewable (the
-general instruction owns it) because it expresses layering, and so does everything about the code
-itself: naming, structure, duplication, typing, logic.
+written about such a line, and no report says "run Prettier" or "format this". Import ORDER stays
+reviewable (the general instruction owns it: it expresses layering), and so does everything about
+the code itself: naming, structure, duplication, typing, logic.
 
 **Endpoint names are out of scope.** Never report the wording, spelling, casing, versioning, path
 segments, trailing slashes, key names or CHANGES of REST endpoint paths and their `endpoints`
@@ -234,13 +233,9 @@ Apply only the winning rule; never report a violation of the overridden rule.
   the context script's: they are in `target.reportPath` before the first part, and no part repeats them.
 - The checklist block and the `<!-- coverage: ... -->` line of Step 3 point 4 are part of this
   format: one of each per analyzed file (the marker alone for a whole-diff mechanical one), written
-  after that file's findings. They are HTML comments, so their text never reaches the rendered page —
-  under `--with-checklist` the renderer reads the ticks, checks them against the marker and shows
-  them as the page's "Pokrycie checklist" section.
-  The cross-file part's `<!-- unverified:` block (`references/cross-file.md`) is a comment too: it proves the
-  cross-file answers to the check, and the page does not show it.
-  Every part carries all three whatever the flags, because the check reads them there.
-  The finished report keeps them only when `target.withChecklist` is true: otherwise the renderer cuts them before it renders, so neither the page nor an `--only-md` Markdown shows a checklist.
+  after that file's findings; the cross-file part carries its `<!-- unverified:` block
+  (`references/cross-file.md`). Every part carries them whatever the flags, because the check reads
+  them there; the renderer shows the ticks only under `target.withChecklist` and otherwise cuts them.
 - Severity emoji, exactly: ⚪ **Low**, 🟡 **Medium**, 🔴 **High**, 🟤 **Critical**, 🔵 **Missing Unit Test**.
 - Assign severity by these criteria, picking the highest that applies:
   - 🟤 **Critical** — security vulnerability, data loss/corruption, state leaking between users or requests, runtime crash or broken build on a main path.
@@ -274,30 +269,21 @@ Apply only the winning rule; never report a violation of the overridden rule.
   (point 3 and the cross-file questions), `Regresja` (point 4), `Czytelność` (point 5), `CLAUDE.md` -
   since the page groups findings by it.
 - `PR Problem`, `PR Expected` and `PR Locations` are written ONLY when `target.htmlReportPath` is not
-  null. An `--only-md` run has no HTML page and so no way to post a comment, and its findings carry
-  the four fields above and nothing more.
-- `PR Problem`, `PR Expected` and `PR Locations` are the text of the pull request comment, so they
-  are the only fields written in ENGLISH — no Polish words, ever. Write them for a reviewer who sees
-  the comment on GitHub and never opens the report: everything needed to act on the finding has to
-  be in those three fields, and every concrete name the Polish `Problem` and `Expected Result` use
-  has to appear there too, in backticks.
-  - `PR Problem` — two sentences. The first says what is wrong at the cited lines, naming the
-    symbols involved (`method`, `field`, `selector`, `effect`, template element, style rule). The
-    second states the concrete consequence: the runtime behaviour, the regression risk, the leak or
-    the maintenance cost that makes it worth fixing.
-  - `PR Expected` — two to three sentences. The first is the state the code should be in; the rest
-    is the concrete way to get there — the operator, API, pattern, structure or test to use, and
-    where it goes. Carry over every concrete name the Polish `Expected Result` proposes (method,
-    field, action, selector, component, style class, translation key, spec file), so no part of the
-    proposal is left behind in the Polish report.
-  - `PR Locations` — a comma-separated list of every place the change has to be made, in the order
-    the work would be done. Write `` `<path or file name>` `` when the file itself is the target and
-    `` `<file>` → `<symbol>` `` when a specific method, effect, selector, template block, style rule
-    or key is. List the reported file first, then every other file the fix reaches (actions,
-    reducer, facade, template, styles, translations, spec). It is never empty — with nothing else to
-    name, it is the reported file alone.
-  Still no severity, no rule name, no Polish, and no sentence that only restates the Polish fields
-  without adding the English detail above.
+  null: an `--only-md` run cannot post a comment, and its findings carry the four fields above only.
+- They are the pull request comment, the only fields in ENGLISH — no Polish words, ever — written for
+  a reviewer who never opens the report: everything needed to act is in them, and every concrete
+  name the Polish `Problem` and `Expected Result` use appears there too, in backticks.
+  - `PR Problem` — two sentences: what is wrong at the cited lines, naming the symbols involved
+    (`method`, `field`, `selector`, `effect`, template element, style rule); then the concrete
+    consequence (runtime behaviour, regression risk, leak, maintenance cost).
+  - `PR Expected` — two to three sentences: the state the code should be in, then the concrete way
+    to get there (operator, API, pattern, structure or test, and where it goes), carrying over every
+    concrete name the Polish `Expected Result` proposes.
+  - `PR Locations` — comma-separated, every place the change has to be made, in work order:
+    `` `<path or file name>` `` for a whole file, `` `<file>` → `<symbol>` `` for a method, effect,
+    selector, template block, style rule or key; the reported file first, then every other file the
+    fix reaches. Never empty: at least the reported file.
+  No severity, no rule name, no Polish, no sentence that only restates the Polish fields.
 - The severity is a bold lead line — `<emoji> **<Severity>**` with NO leading `- ` — that opens the
   block; the other fields (seven, or four in an `--only-md` run) follow it as `- ` bullet lines in
   the order shown. Each field is its

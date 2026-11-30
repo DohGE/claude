@@ -131,9 +131,22 @@ states are **refused**, each with the fix in the message, and none of them is fo
 
 | State | Why it is refused |
 |---|---|
-| checked out somewhere AND holding commits origin lacks | a fix made beside them would leave them behind |
+| checked out somewhere AND holding commits that exist nowhere else | a fix made beside them would leave them behind |
 | no `origin/<branch>` | the fix could never reach the pull request |
-| diverged from `origin/<branch>` | no push could succeed, and rebasing on the user's behalf is not this skill's call |
+| diverged from `origin/<branch>` with commits that exist nowhere else | no push could succeed, and rebasing on the user's behalf is not this skill's call |
+
+"Exist nowhere else" is decided commit by commit (`classifyAhead`, with `--base=<pr base>`). A
+local commit is no one's unpushed work when it is reachable from `origin/<base>`, when its patch
+(`git cherry`, patch-id) is in `origin/<base>` or `origin/<branch>`, or - for a diverged branch,
+whose origin was rewritten - when `origin/<branch>`, or a squash `<subject> (#N)` of `origin/<base>`,
+holds a commit with its subject made no earlier (the pre-rebase copy). A merge counts as the parents
+it adds. When every commit is such, the local branch is a stale copy: it is left exactly as it is,
+the run works on `doh-fixpr/<branch>` from `origin/<branch>`, and a warning names the copy and the
+command that drops it (`staleCopy` in the answer). On 2026-11-24 and 2026-11-27 a branch held by a
+task worktree was refused for "22 unpushed commits" - 21 already in master through squash-merged
+pull requests and the old version of its own commit - until the user wrote "porzuć commity i napraw
+pull request". A newer local commit under an older subject (a stopped run's rebased, unpushed `CR`)
+stays real work, and the refusal names every real commit.
 | a folder in the way that holds something of its own | a registered worktree, a `.git`, a link, or a file the branch does not have - named in the message |
 
 A branch the user has checked out (and pushed) is no longer refused: it is worked on a branch of the
@@ -290,8 +303,18 @@ instead of a whole project's suite:
 
 `{pattern}` becomes the specs as one quoted regular expression, each path escaped (`+`, `(`, `.`
 and the rest) and several joined as `(a|b)` - what `--testPathPattern` and `--test-path-pattern` take.
-`{specs}` becomes the quoted paths themselves. A long list runs as several commands. An entry
-without `related` is not run for single specs; the step says so.
+`{specs}` becomes the quoted paths themselves. A long list runs as several commands.
+
+An entry without `related` (and without `{files}`) gets one derived from its command when the
+command is recognisable: `npm|pnpm|yarn run <script>` whose script is `ng test <project>` (through
+the local Angular CLI, `--test-path-pattern` for the jest builder, `--include` for karma), jest or
+vitest; a direct `ng test <project>`; a direct jest or vitest call. dpx's checks.json named
+`npm run test:dpx` and no `related`, so from 2026-11-24 to 11-27 every `--tests=near` pass of every
+fix agent ran the whole suite: 589 to 2,619 s a test step, 11 of them over the 1,200 s limit, 404 of
+one fix agent's 935 API calls spent waiting for gate results. When nothing can be derived, a near or
+`--specs` pass runs none of that entry's specs and says so in the step's reason (`unscoped: true`, the
+pass answers `partial`); the full pass runs the entry's own command as always. The preflight warns
+once per run about such an entry (`preflight related:`), with the line to add.
 
     node scripts/checks.cjs --root=<worktree> --out-dir=<dir> --specs=projects/web/src/app/+state/tests/items.effects.spec.ts
 
@@ -340,6 +363,47 @@ it is never reported as green: the fix agent's report and result (`gate`), the l
 and the summary all say the tests did not run. A change that touched no project with tests is
 plain `green`: the tests exist, and nothing of theirs changed.
 
+A test command that exits 0 without running one test is `green-no-tests` too, never `green`: a
+runner told to pass with no tests (jest and vitest `passWithNoTests`, karma without
+`failOnEmptyTestSuite`) says so in one quiet line — `No tests found, exiting with code 0`. The
+`test` step then carries `noTests`, `vacuous` (`suite`: a command that runs every test ran none,
+which is never right; `scoped`: only commands over the changed files, `{files}` or `related`, which
+may reach no test) and the runner's line as its `reason`. One known cause is named in that reason: a
+checkout under a folder whose name starts with a dot — jest and vitest match their test files with
+globs that skip dot-folders, against the absolute path. Three parts of a split task were verified
+"green" that way in `.doh-parts` while CI failed a unit test on the same commits (2026-11-30), so
+implementNewFeature's `verify-parts.cjs` checks its parts out under `doh-parts` and reports a part
+whose suite ran nothing as `BLOCKED`.
+
+`timeout` is a gate whose every failed step timed out — not proven, not broken. A step that times out
+is run once more by `checks.cjs` itself, the same command with twice the time limit, before anything
+is reported (`rerun` on the step and a warning say so); only when it times out again does it stay
+`failed` with `timedOut: true`. One step that failed on the code makes the gate `red` whatever else
+timed out, and a typecheck that only timed out does not skip the tests and the build. The exit code is
+1, as for `red`; the cache never keeps it. Consumers never hand it to a fix, adapt or conflict agent as
+red code, never count it against a fix budget, and report it as a timeout with the step and its log.
+Evidence (2026-11-17 to 11-27): a fix agent of a pull request with no comments made three gate passes
+that all timed out and ended `error` after 194 minutes; two adapt/landing agents were spawned for
+timeouts alone; a restack went through a test timeout and a 2,503 s build timeout before turning green.
+E2E runs (`--only=e2e`) are not re-run: half an hour each, with their own limit and blocked verdict.
+
+A machine that slept through a step counts as a timeout, re-run the same way, and the step's `reason`
+(or `rerun`) says the machine was suspended. Steps had recorded "18 h wall clock" and "2,800 s wall
+for a 1,200 s limit" and were reported red; whole gates were then re-run by hand. Detected two ways:
+the wall clock ran past the time limit by more than two minutes (spawnSync's timer counts only time
+awake), or the wall clock ran more than a minute ahead of the monotonic one during the command.
+
+The pre-commit step (and implementNewFeature's `finish-pr.cjs` commit) retries one failure and no other:
+the project's `eslint_d` failing to start its daemon (`eslint_d: Failed to start daemon – Error: Timed
+out waiting for config` - eslint_d 15 gives a new daemon a fixed 2 s to write its config, and a cold
+ESLint config load in a worktree takes longer). The daemon is restarted first (`eslint_d restart`, when
+the project has it in `node_modules`), and `finish-pr.cjs` puts its pre-commit snapshot back before the
+second commit - lint-staged's revert had once dropped two files from the commit made after it. Failing
+that way twice, the step is `timedOut` with `lintDaemon: true` and the gate `timeout`, never a lint
+error of the code; `finish-pr.cjs` says `PRECOMMIT_TIMEOUT <errorsPath>`, or `COMMIT_REFUSED` with the
+daemon named in the log's first line. It failed four times between 2026-11-19 and 11-30, and agents ran
+`eslint_d restart` by hand 44 times.
+
 ### CI
 
 The collector greps the project's CI files (`Jenkinsfile`, `.github/workflows/*.yml`,
@@ -375,8 +439,8 @@ repairs, and the agent's brief forbids each of them by name.
 The commands themselves are run by `scripts/checks.cjs`, not assembled by the agent: it reads the
 package manager from the lockfile, sets `CI=1` and `FORCE_COLOR=0`, appends the non-interactive flag
 the project's own test runner understands (`--run` for Vitest, `--ci --watchAll=false` for Jest,
-`--watch=false` for Angular and Karma), gives each command a finite timeout, and treats a timeout as a
-failure rather than a hang.
+`--watch=false` for Angular and Karma), gives each command a finite timeout, and runs a command that
+times out once more before it reports a `timeout` - never a hang, never a pass, never red code.
 
 Whether a command passed is its exit code, never the agent's reading of what it printed. A passing
 command's output is never read at all.
@@ -397,10 +461,15 @@ cause. It is the same discipline the skill applies to comment bodies.
 2. Fix them.
 3. Check every comment again against the final code, and Grep the uses of everything the fixes
    changed, so nothing outside the comments breaks.
-4. Review the run's own change with `/doh:codeReview staged --project=<worktree> --only-md --light`,
-   made by a background sub-agent of its own - its rules and bundles never enter the fixing agent's
-   conversation - and apply the findings whose fix leaves behaviour as it is; the rest are named in
-   the report, each on one of three grounds.
+4. Review the run's own change, sized to it (`git diff --shortstat HEAD` and the new files): no
+   changed line → no review; at most 40 changed lines and no new file → the fixing agent reads its
+   own diff against the file's project rules; more → `/doh:codeReview staged --project=<worktree>
+   --only-md --light`, made by a background sub-agent of its own (its rules and bundles never enter
+   the fixing agent's conversation). Apply the findings whose fix leaves behaviour as it is; the
+   rest are named in the report, each on its ground. The result file says which (`review`:
+   `skipped` / `inline` / `agent`). Across three runs of 2026-11-17..30 the self-review agents and
+   their walkers made 254k of 738k, 125k of 344k and 220k of 607k output tokens; in 22 result
+   files they fixed 18 findings, and 11 runs fixed none.
 5. Bring the gate green.
 6. Commit and land it, as the target's `landing` says:
    - `rebase` - onto `origin/<base>` (a conflict, or a gate the rebase turned red, leaves the commit
@@ -414,6 +483,30 @@ cause. It is the same discipline the skill applies to comment bodies.
 The fixing agent waits for long work in slices of under three minutes (`wait-part.cjs`) and never
 loads a tool: its prompt cache lives five minutes, and the run of 2026-11-03 paid 1.3M cache-write
 tokens - 27% of all - for `ToolSearch select:Monitor` and for waits that outlived it.
+
+Agent types: the fix agent and its self-review are `doh:pipeline-step` (files, shell, Agent, Skill);
+the landing and conflict agents and the fix workers `doh:pipeline-worker` (files and shell);
+`general-purpose` only where the Agent tool lists neither. A general-purpose agent starts every
+call with about 37k tokens of context, a pipeline worker with about 9k. The briefs need no other
+tool - no PowerShell: the shell is Bash, scripts are Node.
+
+The fix, landing and conflict briefs state four rules up front, each a repeated error of two weeks
+of runs: Read a worktree file before its Edit (the worktree is outside the session's working
+directory: 42 "File has not been read yet"); no shell read of the worktree (43 calls refused by
+`bash-guard.cjs`); no `python` (10 calls on a machine without it); a script of more than one line
+goes to a file run with `node`, never an inline `node -e` with quotes (10 quoting failures).
+
+A target with nothing to fix - no open comment, no `--task`, no finding, nothing to restore - gets
+no agent when CI is green on its head (`fixpr-launch.cjs` reads it with `ci-status.cjs
+--timeout-min=0`): the launch writes the result an agent would have left (`skipped`), and the
+landing and the summary ("brak otwartych komentarzy, CI zielone") take it from there; a held part
+still gets its worktree for its landing. Red, running or silent CI → an agent, as before. One such
+agent ran 194 minutes and ended in error, another 61 minutes and committed nothing.
+
+A gate step that timed out twice (the gate's `timeout` verdict) is not red code: the fix agent
+repairs nothing for it and does not count the pass, its last pass timing out ends the run with
+`gate: "timeout"` in the result file; a landing answers `gate-timeout` and gets no landing agent;
+the summary names each such step with its log, apart from the red ones.
 
 ## Stacks
 
@@ -436,6 +529,17 @@ A held part's agent runs lint, typecheck and tests only; its build runs once, at
 
 `--restack` moves the whole stack onto its newest base before any fix (`/doh:restack`), so the fixes
 land once on current code. `/doh:restack` alone (skills/restack) is the same climb without fixes.
+Without the flag, `stack-preflight.cjs` checks whether each stack's bottom (and each `keep-base`
+target) still merges into `origin/<base>` (`git merge-tree --write-tree`, after its fetch): one that
+does not is in `baseConflicts`, with the conflicting files, and the orchestrator restacks before any
+launch. The summary says again, at the end, whether each bottom merges. On 2026-11-18 and
+2026-11-25 the user found "part-1 ma konflikty z masterem" after the run, and every part was moved
+and gated again (1h13 with three conflict agents; about a day with four).
+
+A landing or climb whose gate step timed out twice is `status: gate-timeout` (`timedOutSteps`, each
+with its log): the part is taken back to where it was, no agent gets it, and the climb stops there
+with its worktree taken down; `/doh:restack --resume` moves that part again (`retried`), off where
+its parent stood before the climb.
 
 `restack.cjs --action=land` moves a held part once its parent has landed: it fetches the parent,
 replays only the part's own commits onto it (`git rebase --onto origin/<parent> <parent tip at the
@@ -701,9 +805,9 @@ rule itself: editing its own settings is refused as self-modification.
 | `scripts/pr-comments.cjs` | argument parsing, the preflight (`--push`, `--dry-run`, `--preflight`), the commit prefix and `CR` message, the per-branch comment JSON, and identical per-branch warnings folded into one line |
 | `scripts/preflight.cjs` | before any worktree: origin reachable without a prompt, a git identity, a GitHub token GitHub accepts (and its source), a complete main `node_modules`; each failure with its fix |
 | `scripts/checks.cjs` | the gate: command discovery, non-interactive flags, timeouts, one log per step and an errors-only excerpt per failed one; implementNewFeature's agents run their unit tests and builds through it too |
-| `scripts/worktree.cjs` | branch-state refusals, worktree creation under a repository lock, bootstrap (a main `node_modules` that is gone or misses declared packages stops the run before any agent, never an install in its place: `mainBroken`, from `mainModulesHealth`; a stale `node_modules` cleared and linked over; a bounded install that never runs through a link; install artefacts in tracked files put back), removal (install artefacts discarded when they are all there is, links first, git's own reason on a refusal, a main `node_modules` that disappeared or shrank reported as `mainModulesLost`); `--resume=yes` takes a stopped run's worktree as it is, or makes it again from the local branch holding its unpushed commit |
+| `scripts/worktree.cjs` | branch-state refusals (a stale copy whose every local commit is on origin already is left as it is and worked around, `classifyAhead`), worktree creation under a repository lock, bootstrap (a main `node_modules` that is gone or misses declared packages stops the run before any agent, never an install in its place: `mainBroken`, from `mainModulesHealth`; a stale `node_modules` cleared and linked over; a bounded install that never runs through a link; install artefacts in tracked files put back), removal (install artefacts discarded when they are all there is, links first, git's own reason on a refusal, a main `node_modules` that disappeared or shrank reported as `mainModulesLost`); `--resume=yes` takes a stopped run's worktree as it is, or makes it again from the local branch holding its unpushed commit |
 | `scripts/resolve-threads.cjs` | closes exactly the threads a run fixed, each after a reply naming the commit; a 5xx is retried and a reply that already landed is never posted twice; `--skip-resolved` leaves the threads GitHub shows closed alone |
-| `scripts/restack.cjs` | lands a held part of a stack onto its landed parent (`land`, append and import-block conflicts merged, `noop` when nothing moves, a missing git identity or a wrong old tip an error, `--run` reads the part from the run file, `--pending-steps`, `--summary`), checks a stack (`verify`, `--run`), moves the parts above a changed one (`cascade`), moves a whole stack onto its base (`stack`, `plan` - /doh:restack) and pushes `HEAD` (or `--commit`) with retry (`push`); `land --keep-base=yes` moves a bottom only when it no longer merges; with `--run`, land and push keep their answer in the run file |
+| `scripts/restack.cjs` | lands a held part of a stack onto its landed parent (`land`, append and import-block conflicts merged, `noop` when nothing moves, `gate-timeout` when its gate only timed out, a missing git identity or a wrong old tip an error, `--run` reads the part from the run file, `--pending-steps`, `--summary`), checks a stack (`verify`, `--run`), moves the parts above a changed one (`cascade`), moves a whole stack onto its base (`stack`, `plan` - /doh:restack) and pushes `HEAD` (or `--commit`) with retry (`push`); `land --keep-base=yes` moves a bottom only when it no longer merges; with `--run`, land and push keep their answer in the run file |
 | `scripts/symbol-uses.cjs` | where names are still used - in the worktree (a rename's leftovers) and in the parts stacked above (`--refs`) |
 | `scripts/agent-stop.cjs` | SubagentStop hook: a fix or restack agent ends with its JSON object alone, and never while its own background work runs |
 | `scripts/pr-media.cjs` | downloads the screenshots and recordings of the comments, a recording as still frames |
@@ -712,8 +816,8 @@ rule itself: editing its own settings is refused as self-modification.
 | `scripts/score-fix.cjs` | the quality meter's scorer: verdicts, checks on the result, landing, scope, gate |
 | `test-key/` | the meter's fixture (`fixture/`, built by `make-fixture.cjs`), its key (`key.json`) and the reference fix (`solution/`) |
 | `../../scripts/render-agent-prompt.cjs` | renders `fix-agent.md` to `promptPath` with every `{{PLACEHOLDER}}` filled and only the `{{#if …}}` blocks of this agent kept (its landing, push, inputs), so the orchestrator hands the agent a path instead of carrying the brief twice; an absolute path with `..` in it is written the way it resolves |
-| `scripts/stack-preflight.cjs` | before the agents: every part of a stack that imports a file only a later part adds (`leaks`), and what each part restores verbatim first (`restore`), from git alone |
-| `scripts/fixpr-launch.cjs` | one target ready for its agent: the worktree, the brief and its two step files (`fix-visual-agent.md`, `fix-land-agent.md`), every value read from the run file; what it was given and made kept there (`launch`); run in the background, one per target (`linked` says whether `node_modules` is the main checkout's) |
+| `scripts/stack-preflight.cjs` | before the agents: every part of a stack that imports a file only a later part adds (`leaks`), and what each part restores verbatim first (`restore`), from git alone; whether each bottom still merges into its base (`bottoms`, `baseConflicts`) |
+| `scripts/fixpr-launch.cjs` | one target ready for its agent: the worktree, the brief and its two step files (`fix-visual-agent.md`, `fix-land-agent.md`), every value read from the run file; what it was given and made kept there (`launch`); run in the background, one per target (`linked` says whether `node_modules` is the main checkout's); a target with nothing to fix and CI green on its head gets no agent (`skipped`) |
 | `scripts/fixpr-after.cjs` | after a target lands: threads closed, every comment checked, the app stopped, the worktree down, the outcome kept in the run file, the next held part moved onto it (`--land-next=yes`); identical resolve and reply failures as one `{ error, count, ids }` each; `--resolve-only=yes` runs the thread step alone again |
 | `scripts/fixpr-resume.cjs` | a stopped run's next step per target (`--resume`), from the run file, the result files and git; an unpushed commit a worktree or branch holds goes through `land`, a bare `push` only for one nothing holds |
 | `scripts/run-file.cjs` | every write of a target's field into the run file, read again and written under a lock folder, so background launches and landings never drop each other's |

@@ -41,7 +41,7 @@
    `node "<SKILL_DIR>/scripts/post-state.cjs" --port PORT '{"taskId":"T","root":"<ROOT>","base":"<BASE>"}' '{"taskId":"T","step":4,"status":"in_progress","activeStep":4,"progress":0}'`
    — the summary names `root`, and the pull request targets `base`.
 2. Spawn the implementation agent from `references/implementation-agent.md`, per "Spawning a
-   sub-agent" (`ROOT` is the one step 4 just fixed, and the root and base are posted first, so
+   sub-agent" (`doh:pipeline-step`; `ROOT` is the one step 4 just fixed, and the root and base are posted first, so
    `task-info.cjs --render` fills `BASE` — the TDD gate compares against it). It reports progress
    itself via POST /api/state and writes code against the `doh:codeReview` checklist of each file's
    kind (its "Coding rulebook" section). A plan of more than three tasks it does not write alone:
@@ -114,8 +114,9 @@
 
    It first puts HEAD back on `<branch>-part-<N>` (the index holds the fixes over it), then
    gives every staged hunk to the latest part that wrote the lines it changes (`git blame`; an
-   inserted line goes with the line above it, a line older than the task and a new file with the
-   latest part that touched the file, else the last part), rebuilds each part's commit with its
+   inserted line goes with the line above it, a line older than the task with the latest part
+   that touched the file, else the last part; a NEW file with the earliest part one of whose
+   fixes names it — an import, a templateUrl — else the last part), rebuilds each part's commit with its
    own fixes — the part's own message and author, as `git commit --amend` would — and moves
    every `<branch>-part-<n>` onto it. One line, a FIXED IDENTIFIER:
    `FIXUPS_APPLIED {"<part>":<hunks>}`, `NOTHING_STAGED`, or `FIXUPS_KEPT <reason>` — HEAD is on

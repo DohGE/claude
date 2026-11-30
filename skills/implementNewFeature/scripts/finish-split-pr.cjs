@@ -16,8 +16,10 @@
 // Prints as it goes, stopping at the first failure (FIXED IDENTIFIERS):
 //   split-fixups.cjs's line: FIXUPS_APPLIED {…} | NOTHING_STAGED | FIXUPS_KEPT <reason>
 //   after FIXUPS_KEPT, finish-pr.cjs's lines for the amend of the last part: PRECOMMIT_FAILED <errorsPath> |
+//     PRECOMMIT_TIMEOUT <errorsPath> (timed out twice: not proven, not broken) |
 //     COMMITTED <sha> | COMMIT_REFUSED <log> + CHANGES_KEPT / CHANGES_RESTORED / CHANGES_LOST <snapshot>
-//   verify-parts.cjs's lines: PART <n> GREEN | RED … | BLOCKED …, then PARTS_GREEN | PARTS_RED <n,…> | PARTS_BLOCKED <reason>
+//   verify-parts.cjs's lines: PART <n> GREEN | RED … | BLOCKED … (a step that timed out is BLOCKED) |
+//     PARTS_NO_LINT <reason>, then PARTS_GREEN | PARTS_RED <n,…> | PARTS_BLOCKED <reason>
 //   PUSHED <branch> per part | PUSH_FAILED <branch> <reason>
 //   PR_CREATED <url> | PR_EXISTS <url> | PR_FAILED <reason>, one per part, in order
 // Exit 0 when every part has its pull request.

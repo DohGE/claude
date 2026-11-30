@@ -1973,6 +1973,7 @@ function buildContext(options) {
         number: i + 1,
         lineCount: reviewBundle.lineCountOf(reviewedTexts.get(f.path)),
         readChars: (readText === null ? 0 : readText.length) + diffChars,
+        patch: f.diffPath ? patchText : null,
         render: {
           file: f,
           kind,
@@ -2112,12 +2113,23 @@ function buildContext(options) {
         lineCount: b.lineCount,
         partPath: reviewBundle.partPathOf(target.reportPath, b.number, n),
         batch: at && at.batch.length > 1 ? at.batch.map((number) => byNumber.get(number).file.path) : null,
+        diff: b.file.diffInBundle ? b.patch : null,
       };
     };
+    // A short diff rides in its file's bundle (`## Diff`, review-bundle.cjs diffInlines) when the
+    // bundle still takes one Read with it: one Read less per file, none more.
     // The pages of each bundle, cut before any `## Dalej` names them: that section comes last, so
     // the lines above it are the same in the bundle as written, and the last page reads to the end.
+    // Room left for the `partia:` and `## Dalej` lines, which come after this measure.
+    const inlineRoom = { chars: reviewBundle.pageLimits.chars - 4000, lines: reviewBundle.pageLimits.lines - 60 };
+    const bundleText = (b) => reviewBundle.renderBundle({ ...renderedOf(b), ...(b.file.mechanical ? { fullPath: `${b.file.bundlePath}` } : {}) });
     for (const b of bundles) {
-      const pages = reviewBundle.pagesOf(reviewBundle.renderBundle({ ...renderedOf(b), ...(b.file.mechanical ? { fullPath: `${b.file.bundlePath}` } : {}) }));
+      if (reviewBundle.diffInlines(b.patch)) {
+        b.file.diffInBundle = true;
+        if (reviewBundle.pagesOf(bundleText(b), inlineRoom)) delete b.file.diffInBundle;
+        else delete b.file.diffPages;
+      }
+      const pages = reviewBundle.pagesOf(bundleText(b));
       if (pages) b.file.bundlePages = pages;
     }
     for (const b of bundles) {
@@ -2603,10 +2615,10 @@ function pruneSnapshots(dir, keep = [], maxAgeMs = 24 * 60 * 60 * 1000) {
 // same number, for a session that dispatches them through the Agent tool). The script is copied
 // into the run folder: the Workflow tool runs a `scriptPath` only from a folder of the project,
 // and the plugin's own lies outside it. `args` stays small - the script derives each brief's
-// path from `dir` and the window's number.
-// The copy carries the run's `args` itself (the script's `baked` line): the conversation passes only
-// the path, where it retyped 3 kB of window tuples into the call before (2026-10-30, 42 windows).
-const bakedArgsLine = /^const baked = null\b.*$/m;
+// path from `dir` and the window's number, and a first Read inside `dir` is named relative to it.
+// The copy is the skill's script byte for byte and the run's data goes in the call's `args`: a copy
+// with the args written into it (15,153 characters) was too long for Claude Code to show for
+// approval, and four calls were refused in 25 minutes (2026-11-17).
 function runWorkflow(result, options) {
   const windowed = result.targets.filter((target) => (target.windows || []).length > 0);
   const total = windowed.reduce((sum, target) => sum + target.windows.length, 0);
@@ -2645,24 +2657,29 @@ function runWorkflow(result, options) {
       }),
       // A window's place in the queue: what its walk writes, and what waits for it (review-windows.js).
       costs: target.windows.map((w) => w.cost || 0),
-      firsts: target.windows.map((w) => w.first || []),
+      firsts: target.windows.map((w) => (w.first || []).map((read) => insideDir(target.workDir, read))),
       cross: { model: cross.model || '', effort: cross.effort || '', cost: reviewBundle.crossOutput(target.files.length) },
       // Light work - read a named file, settle an item - on the light model.
       ...(target.gapsBriefPath ? { gaps: { model: 'sonnet', effort: 'medium' } } : {}),
     })),
   };
   const source = path.join(defaultSkillDir, 'workflows', 'review-windows.js');
-  let scriptPath = source.replace(/\\/g, '/');
   try {
     const copy = path.join(path.dirname(path.dirname(windowed[0].reportPath)), 'review-windows.js');
-    const text = fs.readFileSync(source, 'utf8');
-    if (!bakedArgsLine.test(text)) throw new Error(`${source} has no \`const baked = null\` line to write the run's args into`);
-    fs.writeFileSync(copy, text.replace(bakedArgsLine, () => `const baked = ${JSON.stringify(args)}`));
-    return { scriptPath: copy.replace(/\\/g, '/') };
+    fs.copyFileSync(source, copy);
+    return { scriptPath: copy.replace(/\\/g, '/'), args };
   } catch (err) {
-    result.warnings.push(`Could not write the workflow script into the run folder (${(err && err.message) || err}) - the Workflow tool may refuse ${scriptPath}; pass its text as \`script\`, with \`args\` from the context file's \`workflow\`.`);
+    result.warnings.push(`Could not copy the workflow script into the run folder (${(err && err.message) || err}) - the Workflow tool may refuse ${source.replace(/\\/g, '/')}; pass its text as \`script\`, with the same \`args\`.`);
   }
-  return { scriptPath, args };
+  return { scriptPath: source.replace(/\\/g, '/'), args };
+}
+
+// A Read of the window's first batch, relative to the target's work folder when it lies inside it
+// (the workflow script puts the folder back): the conversation retypes `args` into the call.
+function insideDir(dir, read) {
+  const base = `${String(dir).replace(/\\/g, '/').replace(/\/+$/, '')}/`;
+  const text = String(read).replace(/\\/g, '/');
+  return text.startsWith(base) ? text.slice(base.length) : read;
 }
 
 function main() {

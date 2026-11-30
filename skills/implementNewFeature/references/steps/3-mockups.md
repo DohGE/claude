@@ -22,7 +22,8 @@ as their stories render them (`scripts/storybook-snapshot.cjs`, from a build it 
 session when there is none) — the agent's brief says how.
 
 1. POST `{"taskId":"T","step":3,"status":"in_progress","activeStep":3,"progress":5,"currentOperation":"Designing screens"}`.
-2. Spawn the mockup agent from `references/mockup-agent.md`, per "Spawning a sub-agent".
+2. Spawn the mockup agent from `references/mockup-agent.md`, per "Spawning a sub-agent"
+   (`doh:pipeline-worker`).
 3. Keep only `mockupRounds(T)`, for the progress bar. The chat transcript and the `rev` the UI
    re-renders on are the SERVER's — never hold either in your context. Loop on the agent's final JSON:
    - `{"type":"mockup","summary","screens":[…]}` → `mockupRounds(T)++`, then put the round on

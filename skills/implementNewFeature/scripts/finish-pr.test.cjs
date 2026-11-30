@@ -104,6 +104,66 @@ test('a refused commit is never retried, and staged work its hook dropped is put
   assert.throws(() => git(r.remote, 'rev-parse', 'feature/x'), 'nothing was pushed');
 });
 
+test('a pre-commit gate that only timed out is said as a timeout, never as red code', (t) => {
+  const r = repo(t);
+  const result = finishPr(options(r), {
+    checks: () => ({ gate: 'timeout', steps: [{ step: 'precommit', status: 'failed', timedOut: true, errorsPath: '/s/checks/precommit.errors.log' }] }),
+    createPr: () => assert.fail('no pull request'),
+  });
+  assert.deepStrictEqual(result, { lines: ['PRECOMMIT_TIMEOUT /s/checks/precommit.errors.log'], ok: false });
+});
+
+// A real repository whose `git commit` answers from `answers` (one per call; `null` = commit for
+// real), dropping the staged file on a refusal as lint-staged's revert once did.
+function coldStartGit(r, answers) {
+  const real = (args) => {
+    try {
+      return { status: 0, out: '', stdout: execFileSync('git', ['-C', r.root, ...args], { encoding: 'utf8' }).trim() };
+    } catch (err) {
+      return { status: err.status || 1, out: String(err.stdout || '') + String(err.stderr || ''), stdout: '' };
+    }
+  };
+  const seam = (args) => {
+    if (args[0] !== 'commit') return real(args);
+    const answer = answers[seam.commits++];
+    if (answer === null) return real(args);
+    real(['rm', '-q', '-f', 'feature.txt']);
+    return { status: 1, out: answer, stdout: '' };
+  };
+  seam.commits = 0;
+  return seam;
+}
+const daemonDown = '✖ eslint_d --fix a.ts:\neslint_d: Failed to start daemon – Error: Timed out waiting for config\nhusky - pre-commit hook exited with code 1 (error)';
+
+test('a commit refused by the lint daemon\'s cold start is tried once more, from the snapshot, after a restart', (t) => {
+  const r = repo(t);
+  const git = coldStartGit(r, [daemonDown, null]);
+  let restarts = 0;
+  const result = finishPr(options(r, { pr: false }), { git, checks: green, restartLintDaemon: () => { restarts++; } });
+  assert.strictEqual(result.ok, true, result.lines.join('\n'));
+  assert.match(result.lines[0], /^COMMITTED /);
+  assert.deepStrictEqual([git.commits, restarts], [2, 1]);
+  assert.strictEqual(execFileSync('git', ['-C', r.root, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf8' }).trim(), 'feature.txt', 'the file the revert dropped is in the commit');
+});
+
+test('the lint daemon failing twice is reported as the daemon, and any other refusal is never retried', (t) => {
+  const r = repo(t);
+  const git = coldStartGit(r, [daemonDown, daemonDown]);
+  const result = finishPr(options(r), { git, checks: green, restartLintDaemon: () => {}, createPr: () => assert.fail('no pull request') });
+  assert.strictEqual(result.ok, false);
+  assert.match(result.lines[0], /^COMMIT_REFUSED .*commit\.log$/);
+  assert.strictEqual(result.lines[1], 'CHANGES_RESTORED');
+  assert.strictEqual(git.commits, 2);
+  assert.match(fs.readFileSync(path.join(r.taskDir, 'logs', 'commit.log'), 'utf8').split('\n')[0], /^eslint_d's daemon did not start in time .* no lint error of the code/);
+  assert.strictEqual(fs.readFileSync(path.join(r.root, 'feature.txt'), 'utf8'), 'the feature\n');
+
+  const other = repo(t);
+  const lint = coldStartGit(other, ['src/a.ts\n  4:1  error  restricted import\nhusky - pre-commit hook exited with code 1 (error)', null]);
+  const refused = finishPr(options(other), { git: lint, checks: green, restartLintDaemon: () => assert.fail('no restart'), createPr: () => assert.fail('no pull request') });
+  assert.strictEqual(refused.ok, false);
+  assert.strictEqual(lint.commits, 1);
+});
+
 test('a push that is refused stops before the pull request', (t) => {
   const r = repo(t);
   git(r.root, 'remote', 'set-url', 'origin', path.join(path.dirname(r.remote), 'missing.git'));

@@ -200,6 +200,24 @@ test('light consecutive files share a batch up to the limits; a heavy file, a fi
   assert.deepStrictEqual(rb.planBatches([e(1, 60, 1), e(2, 60, 1), e(3, 60, 1)]), [[1, 2], [3]], 'the line cap');
   assert.deepStrictEqual(rb.planBatches([e(1, 5, 61)]), [[1]]);
   assert.deepStrictEqual(rb.readsOf([{ bundlePath: 'b', contentPath: null, diffPath: 'd' }]), ['b', 'd']);
+  assert.deepStrictEqual(rb.readsOf([{ bundlePath: 'b', contentPath: 'c', diffPath: 'd', diffInBundle: true }]), ['b', 'c'], 'a diff the bundle carries is no Read');
+});
+
+test('a short diff rides at the end of its bundle, fenced past any backtick run of its own', () => {
+  const file = { path: 'src/a.ts', status: 'M', changedLines: '2', checklistTotal: 0, contentPath: 'w/01-a.ts', diffPath: 'w/01-a.ts.diff' };
+  const patch = 'diff --git a/src/a.ts b/src/a.ts\n@@ -2 +2 @@\n-const t = ``;\n+const t = `x ${```}`;\n';
+  assert.ok(rb.diffInlines(patch));
+  const next = ['- w/02-b.ts.bundle.md'];
+  const text = rb.renderBundle({ file, kind: null, instructions: new Map(), diff: patch, next });
+  assert.match(text, /^- diff: w sekcji `## Diff` na końcu tej paczki/m);
+  assert.ok(!text.includes('w/01-a.ts.diff'), 'the diff file is not named for a Read');
+  assert.ok(text.endsWith(`## Diff\n\n\`\`\`\`diff\n${patch}\`\`\`\`\n\n## Dalej\n\n- w/02-b.ts.bundle.md\n`), text);
+  assert.ok(rb.renderBundle({ file, kind: null, instructions: new Map() }).includes('- diff: w/01-a.ts.diff'), 'no diff given, the file is named');
+  // A long diff, or one with a line the bundle would cut, stays a Read of its own.
+  assert.ok(!rb.diffInlines(`${'+x\n'.repeat(rb.diffInline.lines + 1)}`));
+  assert.ok(!rb.diffInlines(`+${'y'.repeat(rb.bundleCaps.lineChars)}\n`));
+  assert.ok(!rb.diffInlines('x'.repeat(rb.diffInline.chars + 1)));
+  assert.ok(!rb.diffInlines(null) && !rb.diffInlines(''));
 });
 
 test('a target too long for one conversation is cut into even windows of whole batches', () => {

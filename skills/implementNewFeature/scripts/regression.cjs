@@ -18,14 +18,16 @@
 // `--spec` / `--grep` narrow the E2E run to what a fix touched (a fix agent's own re-run); such a
 // partial run writes e2e-report-partial.json and never the full suite's report.
 // Prints one line per part, then the verdict (FIXED IDENTIFIERS), and writes results/regression.json:
-//   UNIT_PASSED [<note>] | UNIT_FAILED <errorsPath or reason> | UNIT_SKIPPED <reason>
-//   E2E_PASSED | E2E_FAILED <errorsPath> | E2E_SKIPPED <reason> | E2E_BLOCKED <reason>
+//   UNIT_PASSED [<note>] | UNIT_FAILED <errorsPath or reason> | UNIT_SKIPPED <reason> | UNIT_TIMEOUT <errorsPath> (<reason>)
+//   E2E_PASSED | E2E_FAILED <errorsPath> | E2E_SKIPPED <reason> | E2E_BLOCKED <reason> | E2E_TIMEOUT <errorsPath> (<reason>)
 //   MOCKS_REVERTED | MOCKS_LEFT <files>            (only when mocks were applied or found)
-//   PRECOMMIT_PASSED | PRECOMMIT_FAILED <errorsPath> | PRECOMMIT_SKIPPED <reason>
+//   PRECOMMIT_PASSED | PRECOMMIT_FAILED <errorsPath> | PRECOMMIT_SKIPPED <reason> | PRECOMMIT_TIMEOUT <errorsPath> (<reason>)
 //   REGRESSION_GREEN | REGRESSION_RED | REGRESSION_BLOCKED     exit 0 | 1 | 3
 // BLOCKED is the machine, not the code: the backend does not answer, the dev server did not come
-// up, the mocks no longer apply. A skipped part is said, never passed over: a suite nobody ran
-// is not a green one.
+// up, the mocks no longer apply, a suite timed out (the gate already ran it a second time - a
+// `*_FAILED` line for it sent fix agents after code nobody had seen fail). A backend the user said
+// will not answer (environment.cjs) blocks nothing. A skipped part is said, never passed over: a
+// suite nobody ran is not a green one.
 
 const fs = require('node:fs');
 const net = require('node:net');
@@ -120,6 +122,11 @@ async function pickPort(preferred, free = portFree) {
 }
 
 const stepOf = (result, name) => (result.steps || []).find((s) => s.step === name) || { status: 'skipped', reason: 'the step did not run' };
+// A step that timed out twice, or whose lint daemon did not start twice (`lintDaemon`, which the
+// gate marks timed out too): `<PART>_TIMEOUT`, blocked - never a red line a fix agent is sent after.
+const timedOut = (step, part) => (step.status === 'failed' && (step.timedOut || step.lintDaemon)
+  ? { line: `${part}_TIMEOUT ${slash(step.errorsPath || step.logPath || 'no excerpt was written')} (${step.reason || 'the command timed out'})`, blocked: true }
+  : null);
 
 // The spec files a red unit run names, against the ones already known to fail on the task's base
 // (unit-baseline.cjs): a run whose only failures are those is not this task's to repair.
@@ -149,6 +156,8 @@ function runUnit(ctx) {
   if ((result.errors || []).length) return { line: `UNIT_FAILED ${first(result.errors[0])}`, red: true };
   const step = stepOf(result, 'test');
   if (step.status === 'passed') return { line: 'UNIT_PASSED' };
+  const slow = timedOut(step, 'UNIT');
+  if (slow) return slow;
   if (step.status === 'failed') {
     const known = baselineOnly({ errorsPath: step.errorsPath, taskDir: args.taskDir, root: args.root, base: args.base, git });
     if (known) return { line: `UNIT_PASSED ${known} failing spec(s) are known failures of the base (unit-baseline.json)` };
@@ -176,7 +185,7 @@ async function runE2e(ctx) {
   if (!recipe) {
     return { lines: ['E2E_SKIPPED nobody recorded how the app is started (no validation/plan.json, no "visual" section in .claude/doh/checks.json)'], skipped: true };
   }
-  const problems = await pre({ root: args.root, project: args.project, port: 0, urls: recipe.backends, fix: true });
+  const problems = await pre({ root: args.root, project: args.project, taskDir: args.taskDir, port: 0, urls: recipe.backends, fix: true });
   if (problems.length) return { lines: [`E2E_BLOCKED ${problems[0]}`], blocked: true };
 
   // Mocks: back for the length of the run, and gone again whatever the run did.
@@ -217,6 +226,7 @@ async function runE2e(ctx) {
     const step = stepOf(result, 'e2e');
     if ((result.errors || []).length) return { line: `E2E_FAILED ${first(result.errors[0])}`, red: true };
     if (step.status === 'passed') return { line: 'E2E_PASSED' };
+    if (timedOut(step, 'E2E')) return timedOut(step, 'E2E');
     if (step.status === 'failed') return { line: `E2E_FAILED ${slash(step.errorsPath || step.logPath || 'no excerpt was written')}`, red: true };
     return { line: `E2E_SKIPPED ${step.reason || 'the suite did not run'}`, skipped: true };
   };
@@ -244,9 +254,17 @@ async function runE2e(ctx) {
 function runPrecommit(ctx) {
   const { args, checks, git } = ctx;
   git(['add', '-A']);
+  // Nothing staged: every change is committed, as in a split task once its fixes are folded into
+  // the parts. The hook would look at no file ("lint-staged could not find any staged files") and
+  // exit 0 - that was reported as PRECOMMIT_PASSED, and the lint errors of the parts surfaced only
+  // when a commit ran the real hook (2026-11-30).
+  if (git(['diff', '--cached', '--quiet']).status === 0) {
+    return { line: 'PRECOMMIT_SKIPPED nothing is staged, so the pre-commit gate had no file to check (the parts of a split task are committed)', skipped: true };
+  }
   const result = checks({ root: args.root, outDir: path.join(args.taskDir, 'checks'), only: ['precommit'] });
   const step = stepOf(result, 'precommit');
   if (step.status === 'passed') return { line: 'PRECOMMIT_PASSED' };
+  if (timedOut(step, 'PRECOMMIT')) return timedOut(step, 'PRECOMMIT');
   if (step.status === 'failed') return { line: `PRECOMMIT_FAILED ${slash(step.errorsPath || step.logPath || 'no excerpt was written')}`, red: true };
   return { line: `PRECOMMIT_SKIPPED ${step.reason || 'the project has no pre-commit gate'}`, skipped: true };
 }
@@ -263,21 +281,25 @@ async function regression(args, seams = {}) {
     const unit = runUnit(ctx);
     lines.push(unit.line);
     red = red || !!unit.red;
+    blocked = blocked || !!unit.blocked;
     if (unit.skipped) skipped.push('unit');
   }
   // The E2E suite runs after the unit suite, never beside it: both at once are what a machine
   // runs out of memory on.
+  let e2eBlocked = false;
   if (args.only.includes('e2e')) {
     const e2e = await runE2e(ctx);
     lines.push(...e2e.lines);
     red = red || !!e2e.red;
-    blocked = blocked || !!e2e.blocked;
+    e2eBlocked = !!e2e.blocked;
+    blocked = blocked || e2eBlocked;
     if (e2e.skipped) skipped.push('e2e');
   }
-  if (args.only.includes('precommit') && !blocked) {
+  if (args.only.includes('precommit') && !e2eBlocked) {
     const pre = runPrecommit(ctx);
     lines.push(pre.line);
     red = red || !!pre.red;
+    blocked = blocked || !!pre.blocked;
     if (pre.skipped) skipped.push('precommit');
   }
   const verdict = red ? 'REGRESSION_RED' : blocked ? 'REGRESSION_BLOCKED' : 'REGRESSION_GREEN';

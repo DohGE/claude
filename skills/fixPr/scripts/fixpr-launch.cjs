@@ -20,7 +20,10 @@
 //
 // Usage: node fixpr-launch.cjs --run=<fixpr-run-*.json> --branch=<branch> [--push=yes|no] [--language=<name>] [--resume=yes|no]
 // Prints one JSON object: { branch, worktree, promptPath, visualBrief, landBrief, varsPath, installed,
-// linked, heldBy, localBranch, mainBroken, reused, warnings, errors }.
+// linked, heldBy, localBranch, mainBroken, reused, skipped, resultPath, ci, warnings, errors }.
+// `skipped` ({ reason: "no-comments-ci-green", sha }): nothing to fix and CI green on the head - no
+// brief, no agent; `resultPath` holds the result an agent would have left (a held part still gets
+// its worktree). `ci`: CI's state on the head of a target with nothing to fix that was not green.
 //
 // SKILL.md Step 3 runs it in the background, one call per target, so a slow launch (an install of
 // several minutes, bounded by worktree.cjs) never holds back the launches of the parts above it; the
@@ -91,6 +94,7 @@ function recordLaunch(runFile, branch, out, options) {
       t.launch = {
       at: new Date().toISOString(), push: options.push || 'yes', language: options.language || 'English', worktree: out.worktree || null,
       ...(out.localBranch ? { localBranch: out.localBranch } : {}), ...(out.heldBy ? { heldBy: out.heldBy } : {}), ...(out.reused ? { reused: true } : {}),
+      ...(out.skipped ? { skipped: out.skipped } : {}),
       // The reason travels with it: fixpr-summary.cjs puts it first, for the user to repair.
       ...(out.mainBroken ? { mainBroken: out.warnings.find((w) => /^No dependencies for the gate/.test(w)) || true } : {}), errors: out.errors,
       };
@@ -106,6 +110,24 @@ function launch(options, deps = {}) {
   return out;
 }
 
+// Nothing open against the pull request: no comment, no `--task`, no `--local` finding, no file
+// the stack's split left out (`restore`). Only its gate is left to prove.
+const nothingToFix = (target) => {
+  const counts = target.counts || {};
+  return (counts.candidates || 0) === 0 && !counts.task && !(target.restore || []).length;
+};
+
+// The result of an agent that never ran, for a target with nothing to fix whose CI is green on the
+// head: fixpr-after.cjs, the landing of a held part and the summary read it like any other.
+function skippedResult(target, sha) {
+  return {
+    type: 'result', committed: false, pushed: false, held: target.landing === 'hold', commit: null, commitMessage: null, priorCommits: [], rebased: false,
+    reviewReport: null, reviewFindingsFixed: 0, reviewFindingsLeft: 0, fixed: 0, rejected: 0, answered: 0, fixedThreadIds: [], fixedVia: {}, fixedFindingIds: [],
+    verdicts: [], uiUnverified: [], stackImpact: [], lessons: [], visualChecks: [], checksFixed: [], gate: null, verification: [],
+    skipped: { reason: 'no-comments-ci-green', sha }, summary: `No open comments and CI green on ${sha}: no agent was started.`,
+  };
+}
+
 function launchTarget(options, deps = {}) {
   const run = deps.run || runScript;
   const runData = JSON.parse(fs.readFileSync(options.run, 'utf8'));
@@ -113,7 +135,21 @@ function launchTarget(options, deps = {}) {
   if (!target) throw new Error(`${options.branch} is not a target of ${options.run}.`);
   const project = runData.project || path.dirname(options.run);
   const out = { branch: target.branch, warnings: [], errors: [] };
-  const added = run(path.join(__dirname, 'worktree.cjs'), ['--action=add', `--branch=${target.branch}`, `--project=${project}`, ...(options.resume === 'yes' ? ['--resume=yes'] : [])]) || {};
+  // A pull request with nothing to fix got an agent only to run the gate: one ran 194 minutes and
+  // ended in error, another 61 minutes and committed nothing (2026-11-17..30). CI on its head, one
+  // look: green → no agent. Red, still running or silent → the agent, as before. A held part still
+  // gets its worktree: its landing moves it there once the part below has landed.
+  if (options.resume !== 'yes' && nothingToFix(target)) {
+    const ci = run(path.join(__dirname, 'ci-status.cjs'), [`--project=${project}`, `--branches=${target.branch}`, '--timeout-min=0', '--logs=no']) || {};
+    const head = (ci.branches || [])[0];
+    if (head && head.state === 'success' && head.sha) {
+      fs.writeFileSync(`${target.reportPath}.result.json`, `${JSON.stringify(skippedResult(target, head.sha), null, 1)}\n`, 'utf8');
+      out.skipped = { reason: 'no-comments-ci-green', sha: head.sha };
+      out.resultPath = `${target.reportPath}.result.json`;
+      if (target.landing !== 'hold') return out;
+    } else out.ci = head ? head.state : 'unknown';
+  }
+  const added = run(path.join(__dirname, 'worktree.cjs'), ['--action=add', `--branch=${target.branch}`, `--project=${project}`, ...(options.resume === 'yes' ? ['--resume=yes'] : []), ...(target.pr && target.pr.base ? [`--base=${target.pr.base}`] : [])]) || {};
   out.warnings.push(...(added.warnings || []));
   for (const key of ['heldBy', 'localBranch', 'mainBroken', 'reused']) if (added[key]) out[key] = added[key];
   if ((added.errors || []).length > 0 || !added.worktree) {
@@ -126,7 +162,7 @@ function launchTarget(options, deps = {}) {
   // reason is among the warnings.
   out.linked = Boolean(added.dependencies && added.dependencies.linked);
   out.visual = Boolean(added.visual);
-  if (added.mainBroken) return out;
+  if (added.mainBroken || out.skipped) return out;
   const stack = (runData.stacks || []).find((s) => s.includes(target.branch));
   const counts = target.counts || {};
   const promptPath = target.promptPath;
