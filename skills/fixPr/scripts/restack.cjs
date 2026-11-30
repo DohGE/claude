@@ -36,8 +36,10 @@
 // push --run=<file> --branch=<b>: from the worktree, or from the project when it is gone; --commit
 // pushes that commit instead of HEAD. land and push with --run keep their answer on the target in
 // the run file (`landingResult`, `pushResult`), which fixpr-resume.cjs reads.
-// Prints one JSON object. land: `status` is landed | noop | conflict | gate-red | push-rejected |
-// error. `noop`: nothing moved - the part already sat on its parent and origin already had it.
+// Prints one JSON object. land: `status` is landed | noop | conflict | gate-red | gate-timeout |
+// push-rejected | error. `noop`: nothing moved - the part already sat on its parent and origin
+// already had it. `gate-timeout`: every failed gate step timed out (checks.cjs `gate: "timeout"`,
+// already re-run once there) - not proven, not red: no agent, `timedOutSteps` name them.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -638,7 +640,7 @@ function pushWithRetry(tree, args, { delays = [3000, 8000], wait = sleepMs, run 
 
 const gateSummary = (gate) => ({
   gate: gate.gate,
-  steps: (gate.steps || []).map((s) => ({ label: s.label, status: s.status, reason: s.reason || '', errorsPath: s.errorsPath || null, logPath: s.logPath || null })),
+  steps: (gate.steps || []).map((s) => ({ label: s.label, status: s.status, reason: s.reason || '', errorsPath: s.errorsPath || null, logPath: s.logPath || null, ...(s.timedOut ? { timedOut: true } : {}) })),
   errors: gate.errors || [],
   ...(gate.noTests ? { noTests: gate.noTests } : {}),
 });
@@ -972,6 +974,14 @@ function land(options, { runGate = defaultGate } = {}) {
   if (fullGate || (pending.length > 0 && options.gate !== 'no')) {
     const gate = runGate({ worktree: tree, checksDir, parent, only: fullGate ? [] : pending });
     result.gate = gateSummary(gate);
+    // Every failed step timed out, twice (checks.cjs re-ran it with twice the limit): the code is
+    // neither proven nor broken, so no adapt agent gets it as red code. In the runs of 2026-11-17..30
+    // two adapt and landing agents were spawned for timeouts alone. The part stays where it was.
+    if (gate.gate === 'timeout') {
+      if (!git(tree, ['reset', '--keep', before]).ok) result.warnings.push(`Could not take ${branch} back to ${before}; it holds the moved commits.`);
+      result.status = 'gate-timeout';
+      return result;
+    }
     if (![...landable, ...(fullGate ? [] : ['partial'])].includes(gate.gate) || (gate.steps || []).some((s) => s.status === 'failed')) {
       // `--keep`, not `--hard`: an uncommitted file the move did not touch stays as it was.
       if (!git(tree, ['reset', '--keep', before]).ok) result.warnings.push(`Could not take ${branch} back to ${before}; it holds the moved commits.`);
@@ -1090,7 +1100,8 @@ function compactPart(p) {
   return {
     branch: p.branch, parent: p.parent || null, status: p.status, commit: p.commit || null, oldTip: p.oldTip || null,
     rebased: Boolean(p.rebased), pushed: Boolean(p.pushed), gate: gate ? gate.gate : null,
-    redSteps: gate ? (gate.steps || []).filter((s) => s.status === 'failed').map((s) => ({ label: s.label, errorsPath: s.errorsPath || null })) : [],
+    redSteps: gate ? (gate.steps || []).filter((s) => s.status === 'failed' && !s.timedOut).map((s) => ({ label: s.label, errorsPath: s.errorsPath || null })) : [],
+    ...(gate && (gate.steps || []).some((s) => s.timedOut) ? { timedOutSteps: gate.steps.filter((s) => s.timedOut).map((s) => ({ label: s.label, logPath: s.logPath || null })) } : {}),
     conflictFiles: p.conflictFiles || [], oldParentTip: p.oldParentTip || null,
     autoResolved: (p.autoResolved || []).map((r) => r.file || r), worktree: p.worktree || null,
     ...(p.squashed ? { squashed: p.squashed } : {}), ...(p.briefVars ? { briefVars: p.briefVars } : {}), ...(p.mode ? { mode: p.mode } : {}),
@@ -1150,7 +1161,7 @@ function climb(options, deps = {}) {
       result.warnings.push(`${branch} did not sit on ${parent} at ${parentTip.slice(0, 12)}; it moves off ${shared ? `${shared.slice(0, 12)}, the last commit it shares with it` : 'its fork point'}.`);
       parentTip = shared;
     }
-    const added = worktree.add({ project, branch });
+    const added = worktree.add({ project, branch, base: parent });
     if (!added.worktree || (added.errors && added.errors.length) || added.mainBroken) {
       const down = added.mainBroken && added.worktree ? worktree.remove({ project, branch }) : null;
       if (down && down.mainModulesLost) result.errors.push(...(down.errors || []));
@@ -1174,8 +1185,10 @@ function climb(options, deps = {}) {
     } catch (err) {
       landed = { status: 'error', errors: [String((err && err.message) || err)] };
     }
-    // A no-op leaves nothing to resolve: its worktree goes like a landed part's.
-    const keep = !['landed', 'noop'].includes(landed.status);
+    // A no-op leaves nothing to resolve: its worktree goes like a landed part's. So does a part
+    // whose gate timed out: land put it back where origin has it, and `--resume=yes` runs it again.
+    const stop = !['landed', 'noop'].includes(landed.status);
+    const keep = stop && landed.status !== 'gate-timeout';
     const removed = keep ? null : worktree.remove({ project, branch });
     // The main checkout's node_modules gone during that remove (2026-11-19: gone by the end of a
     // climb, nobody knew when): every part above would install instead of linking, so the climb
@@ -1194,7 +1207,7 @@ function climb(options, deps = {}) {
       result.stoppedAt = branch;
       return result;
     }
-    if (keep) {
+    if (stop) {
       result.waiting = stack.slice(i + 1);
       return result;
     }
@@ -1338,6 +1351,12 @@ function stackAction(options, deps = {}) {
     const at = stack.indexOf(state.stopped);
     if (at < 0) return stop(`${state.stopped}, where the last climb stopped, is not a part of ${stack.join(' <- ')}.`);
     const parent = at === 0 ? base : stack[at - 1];
+    if (state.timedOut === state.stopped) {
+      // A part whose gate timed out was put back and its worktree taken down: it moves again, off
+      // where its parent stood before the climb (the bottom: off its merge base).
+      const result = climb({ ...options, project, stack, base, startIndex: at, startParentOldTip: at === 0 ? '' : (state.oldTips || {})[parent] || '', startParentOldTipGiven: false, checksDir, mergedHeads }, deps);
+      return finishStack({ head: { ...head, retried: state.stopped }, result, warnings, prs, checksDir, stateFile, options, project });
+    }
     if (!deps.tips) git(project, ['fetch', '--quiet', 'origin', parent, state.stopped]);
     const sits = deps.sits || ((p, c) => git(project, ['merge-base', '--is-ancestor', `origin/${p}`, `origin/${c}`]).ok);
     if (!sits(parent, state.stopped)) return stop(`${state.stopped} does not sit on ${parent} yet: land it first (the conflict agent's push), then resume.`);
@@ -1357,6 +1376,11 @@ function stackAction(options, deps = {}) {
     if (startIndex < 0) return stop(`${options.start} is not a part of ${stack.join(' <- ')}.`);
   }
   const result = climb({ ...options, project, stack, base, startIndex, startParentOldTip, startParentOldTipGiven: Boolean(options.parentOldTip) && options.resume !== 'yes', checksDir, mergedHeads }, deps);
+  return finishStack({ head: { ...head, ...(resumedAfter ? { resumedAfter } : {}) }, result, warnings, prs, checksDir, stateFile, options, project });
+}
+
+// The climb's answer compacted, the stopped part's brief rendered, and the state kept for --resume.
+function finishStack({ head, result, warnings, prs, checksDir, stateFile, options, project }) {
   const parts = result.parts.map(compactPart);
   const last = parts[parts.length - 1];
   if (last && (last.status === 'conflict' || (last.status === 'gate-red' && last.mode === 'adapt'))) Object.assign(last, renderConflictBrief(project, last, { prs, checksDir, push: options.push, language: options.language }));
@@ -1366,11 +1390,12 @@ function stackAction(options, deps = {}) {
   }
   const previous = readState(stateFile);
   writeState(stateFile, {
-    stack, base, stopped: result.stoppedAt || (last && !['landed', 'noop'].includes(last.status) ? last.branch : null),
+    stack: head.stack, base: head.base, stopped: result.stoppedAt || (last && !['landed', 'noop'].includes(last.status) ? last.branch : null),
+    timedOut: last && last.status === 'gate-timeout' ? last.branch : null,
     oldTips: { ...((previous && previous.oldTips) || {}), ...Object.fromEntries(result.parts.map((p) => [p.branch, p.oldTip])) },
     at: new Date().toISOString(),
   });
-  return { ...head, ...(resumedAfter ? { resumedAfter } : {}), ...result, parts, warnings: [...warnings, ...result.warnings] };
+  return { ...head, ...result, parts, warnings: [...warnings, ...result.warnings] };
 }
 
 function compactLand(result) {

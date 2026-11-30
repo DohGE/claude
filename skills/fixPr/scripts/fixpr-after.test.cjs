@@ -81,6 +81,17 @@ test('a worktree holding uncommitted work, or an agent that ended in error, keep
   assert.throws(() => after.parseArgs(['--run=r', '--branch=b', '--lan-next=yes']), /Unknown argument/);
 });
 
+test('a target no agent ran for (nothing to fix, CI green) removes no worktree it never had and lands its held child', (t) => {
+  const { file, run: data } = setup(t);
+  fs.writeFileSync(`${data.targets[0].reportPath}.result.json`, JSON.stringify({ type: 'result', committed: false, pushed: false, commit: null, fixedThreadIds: [], verdicts: [], skipped: { reason: 'no-comments-ci-green', sha: 's1' } }));
+  const run = fakeRun({ 'verify-fix.cjs': () => ({ ok: true, total: 0 }), 'restack.cjs': () => ({ status: 'landed', commit: 'n2', pushed: true }) });
+  const out = after.after({ run: file, branch: 'part-1', landNext: 'yes', push: 'yes' }, { run, dirty: () => false });
+  assert.deepStrictEqual(run.calls.map((c) => c[0]), ['verify-fix.cjs', 'restack.cjs']);
+  assert.strictEqual(out.removed, false);
+  assert.strictEqual(out.keptWorktree, undefined);
+  assert.strictEqual(out.next.status, 'landed');
+});
+
 // 2026-11-18: one refused token, 26 threads, the same sentence 52 times in the orchestrator's answer.
 test('identical resolve and reply failures come back once each, with their count and ids', (t) => {
   const { file } = setup(t, { child: false });

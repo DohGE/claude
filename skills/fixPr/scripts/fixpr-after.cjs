@@ -152,6 +152,8 @@ function after(options, deps = {}) {
     : !result || result.type === 'error' ? 'the agent ended without a result: its work is for the user to inspect'
       : target.worktree && dirty(target.worktree) ? 'it holds uncommitted work' : null;
   if (keep) out.keptWorktree = { path: target.worktree, reason: keep };
+  // A target no agent ran for (fixpr-launch.cjs `skipped`) has a worktree only when it is held.
+  else if (result && result.skipped && !(target.worktree && fs.existsSync(target.worktree))) out.removed = false;
   else {
     run(scripts.processes, ['cleanup', `--task-dir=${path.join(target.checksDir, 'visual')}`]);
     const removed = run(scripts.worktree, ['--action=remove', `--branch=${target.branch}`, `--project=${project}`]) || {};

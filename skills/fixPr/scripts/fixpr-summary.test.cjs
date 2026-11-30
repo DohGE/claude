@@ -12,7 +12,7 @@ const { tempDir } = require('../../codeReview/scripts/test-helpers.cjs');
 test('the summary names every part, what it fixed and rejected, what to look at and what to run', (t) => {
   const dir = fs.realpathSync(tempDir(t, 'fpc-sum-'));
   const target = (n, extra) => ({
-    branch: `part-${n}`, pr: { number: 100 + n, title: `feat(X): part ${n}`, url: `u${n}` }, reportPath: path.join(dir, `p${n}.md`), local: true,
+    branch: `part-${n}`, pr: { number: 100 + n, title: `feat(X): part ${n}`, url: `u${n}`, base: n === 1 ? 'master' : 'part-1' }, reportPath: path.join(dir, `p${n}.md`), local: true,
     stack: { parent: n === 1 ? null : 'part-1' }, landing: n === 1 ? 'keep-base' : 'hold', ...extra,
   });
   const run = {
@@ -37,12 +37,40 @@ test('the summary names every part, what it fixed and rejected, what to look at 
   const file = path.join(dir, 'run.json');
   fs.writeFileSync(file, JSON.stringify(run));
   const verify = { broken: [{ parent: 'part-1', child: 'part-2', command: 'git rebase --onto origin/part-1 x part-2' }] };
-  const text = summary.render({ run: file, verify: 'yes' }, { run: () => verify });
+  const asked = [];
+  const baseMerge = (b, base) => { asked.push([b, base]); return { merges: false, files: ['src/shared.ts'] }; };
+  const text = summary.render({ run: file, verify: 'yes' }, { run: () => verify, baseMerge });
+  assert.deepStrictEqual(asked, [['part-1', 'master']], 'the bottom, against its base');
   for (const piece of ['#101', 'c1abcdef', 'feat(X): CR', 'cccc3333', 'later parts use the export', 'src/a.html', 'oldName', '/k/raport.md',
-    'part-1 ← part-2', 'git rebase --onto origin/part-1 x part-2', '/doh:restack part-2', 'git pull --rebase', 'C:/x/checkout', 'unit tests', '/c/build.log', '/s/a.png']) {
+    'part-1 ← part-2', 'git rebase --onto origin/part-1 x part-2', '/doh:restack part-2', 'git pull --rebase', 'C:/x/checkout', 'unit tests', '/c/build.log', '/s/a.png',
+    'part-1 MA KONFLIKTY z master: src/shared.ts']) {
     assert.ok(text.includes(piece), piece);
   }
   assert.match(text, /#102[^\n]*niepełna|luki/i, 'a gap in the comment check is said');
+});
+
+// The gate's `timeout` verdict, a target no agent ran for (no comments, CI green) and a self-review
+// scaled to the fix: each said as what it is.
+test('the summary says a timed-out step apart from a red one, a skipped target and how the change was reviewed', (t) => {
+  const dir = fs.realpathSync(tempDir(t, 'fpc-sum-timeout-'));
+  const target = (n, extra) => ({ branch: `b${n}`, pr: { number: 300 + n, title: `t${n}`, base: 'master' }, reportPath: path.join(dir, `b${n}.md`), landing: 'rebase', stack: {}, outcome: { commit: null, pushed: false }, ...extra });
+  const run = { project: dir, stacks: [], targets: [target(1), target(2), target(3), target(4, { landing: 'hold', stack: { parent: 'b3' }, landingResult: { status: 'gate-timeout', timedOutSteps: [{ label: 'build', logPath: '/c/b4/build.log' }] } })] };
+  const write = (n, r) => fs.writeFileSync(path.join(dir, `b${n}.md.result.json`), JSON.stringify(r));
+  write(1, { type: 'error', gate: 'timeout', verification: [{ label: 'lint', result: 'passed' }, { label: 'unit tests', result: 'timeout', logPath: '/c/b1/test.log' }] });
+  write(2, { type: 'result', committed: false, skipped: { reason: 'no-comments-ci-green', sha: 'abcdef1234567' }, verdicts: [] });
+  write(3, { type: 'result', committed: true, review: 'inline', reviewLines: 12, reviewFindingsFixed: 1, reviewFindingsLeft: 0, verdicts: [] });
+  write(4, { type: 'result', committed: false, review: 'skipped', verdicts: [] });
+  const file = path.join(dir, 'run.json');
+  fs.writeFileSync(file, JSON.stringify(run));
+  const text = summary.render({ run: file, verify: 'no' });
+  assert.match(text, /#301: naprawione: —; przekroczony czas \(kod niesprawdzony, nie czerwony\): unit tests \(\/c\/b1\/test\.log\)/);
+  assert.ok(!/#301[^\n]*czerwone: /.test(text), 'a timeout is never said red');
+  assert.match(text, /#302: agent nie uruchomiony — brak otwartych komentarzy, CI zielone na `abcdef123`/);
+  assert.match(text, /#302 t2 \| brak: bez agenta/);
+  assert.match(text, /#303: przegląd w agencie \(mała zmiana, 12 linii\) — naprawione 1/);
+  assert.match(text, /#304: pominięty — brak zmian kodu/);
+  assert.match(text, /#304[^\n]*zatrzymana: gate przekroczył czas/);
+  assert.match(text, /#304: [^\n]*przekroczony czas[^\n]*build \(\/c\/b4\/build\.log\)/);
 });
 
 // 2026-11-18: the same file:line of part-3..7 printed five times per name, about 9 kB for one section.

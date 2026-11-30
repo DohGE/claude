@@ -47,6 +47,7 @@ function landingText(t) {
   if (!l) return 'nie przeniesiona';
   if (l.status === 'landed') return `przeniesiona na ${(t.stack && t.stack.parent) || 'rodzica'}`;
   if (l.status === 'noop') return `bez zmian: już siedziała na ${(t.stack && t.stack.parent) || 'rodzicu'}`;
+  if (l.status === 'gate-timeout') return 'zatrzymana: gate przekroczył czas (nie czerwony)';
   if (t.outcome && t.outcome.landedBy === 'landing') return `przeniesiona przez agenta (${l.mode || l.status})`;
   return `zatrzymana: ${l.status}`;
 }
@@ -185,6 +186,15 @@ function ciText(pr, t) {
   return out;
 }
 
+// The bottom of every stack of the run, and every target that keeps its base for parts above it
+// the run does not name (`keep-base`), with the base it must merge into.
+function bottomsOf(data) {
+  const targets = data.targets || [];
+  const byBranch = new Map(targets.map((t) => [t.branch, t]));
+  const names = [...(data.stacks || []).filter((s) => s.length > 1).map((s) => s[0]), ...targets.filter((t) => t.landing === 'keep-base').map((t) => t.branch)];
+  return [...new Set(names)].map((b) => byBranch.get(b)).filter((t) => t && t.pr && t.pr.base).map((t) => ({ branch: t.branch, base: t.pr.base }));
+}
+
 function render(options, deps = {}) {
   const run = deps.run || runScript;
   const data = JSON.parse(fs.readFileSync(options.run, 'utf8'));
@@ -208,7 +218,7 @@ function render(options, deps = {}) {
     const r = readJson(`${t.reportPath}.result.json`) || {};
     const o = t.outcome || {};
     const pr = `#${t.pr.number}`;
-    lines.push(`| ${pr} ${t.pr.title || t.branch} | ${o.commit ? `\`${short(o.commit)}\` ${o.commitMessage || ''}` : 'brak'} | ${landingText(t)} | ${o.pushed ? 'tak' : 'nie'} | ${r.fixed || 0} / ${r.rejected || 0} / ${r.answered || 0} |`);
+    lines.push(`| ${pr} ${t.pr.title || t.branch} | ${o.commit ? `\`${short(o.commit)}\` ${o.commitMessage || ''}` : r.skipped ? 'brak: bez agenta' : 'brak'} | ${landingText(t)} | ${o.pushed ? 'tak' : 'nie'} | ${r.fixed || 0} / ${r.rejected || 0} / ${r.answered || 0} |`);
     for (const v of r.verdicts || []) {
       if (v.verdict === 'rejected') rejected.push(`- ${pr} ${v.item} — ${v.ground || 'bez uzasadnienia'}`);
       if (v.verdict === 'answered' && v.ground) answered.push(`- ${pr} ${v.item} — ${v.ground}`);
@@ -222,9 +232,17 @@ function render(options, deps = {}) {
     for (const s of r.stackImpact || []) impact.push({ pr, resultFile: `${t.reportPath}.result.json`, ...s });
     for (const v of r.visualChecks || []) visual.push(`- ${pr} ${v.item}: ${v.result}${v.reason ? ` (${v.reason})` : ''}${v.mocked ? ', dane z fixture' : ''}${v.screenshot ? ` — ${v.screenshot}` : ''}`);
     const red = (r.verification || []).filter((v) => v.result === 'failed');
+    // A step that timed out twice (checks.cjs `gate: "timeout"`) is neither green nor red: named
+    // with its log, apart from the red ones - from the agent's last pass or the part's landing.
+    const timedOut = [
+      ...(r.verification || []).filter((v) => v.result === 'timeout').map((v) => ({ label: v.label, logPath: v.logPath })),
+      ...((t.landingResult && t.landingResult.timedOutSteps) || []),
+    ];
     // `green-no-tests`: committed on a gate that ran no unit test - said here, never read as green.
     const untested = r.gate === 'green-no-tests' || (t.landingResult && t.landingResult.gate === 'green-no-tests');
-    gate.push(`- ${pr}: naprawione: ${(r.checksFixed || []).join(', ') || '—'}${red.length ? `; czerwone: ${red.map((v) => `${v.label} (${v.logPath || 'brak logu'})`).join(', ')}` : ''}${untested ? '; testy jednostkowe NIE uruchomione (gate nie zna komendy testów: `.claude/doh/checks.json`)' : ''}`);
+    // No open comment and CI green on the head (fixpr-launch.cjs): no agent ran, nothing to say red.
+    if (r.skipped) gate.push(`- ${pr}: agent nie uruchomiony — brak otwartych komentarzy, CI zielone${r.skipped.sha ? ` na \`${short(r.skipped.sha)}\`` : ''}`);
+    else gate.push(`- ${pr}: naprawione: ${(r.checksFixed || []).join(', ') || '—'}${red.length ? `; czerwone: ${red.map((v) => `${v.label} (${v.logPath || 'brak logu'})`).join(', ')}` : ''}${timedOut.length ? `; przekroczony czas (kod niesprawdzony, nie czerwony): ${timedOut.map((v) => `${v.label} (${v.logPath || 'brak logu'})`).join(', ')}` : ''}${untested ? '; testy jednostkowe NIE uruchomione (gate nie zna komendy testów: `.claude/doh/checks.json`)' : ''}`);
     const ciLine = ciText(pr, t);
     if (ciLine) ci.push(...ciLine);
     if (o.verify) {
@@ -241,7 +259,11 @@ function render(options, deps = {}) {
       const errors = [...new Set([...(rs.failed || []), ...(rs.replyFailed || [])].map((f) => f && f.error).filter(Boolean))];
       checks.push(`- ${pr}: rozwiązane wątki ${rs.resolved}${rs.alreadyResolved ? ` (w tym wcześniej: ${rs.alreadyResolved})` : ''}${(rs.unverified || []).length ? `, otwarte (commit nie zmienia ich plików): ${rs.unverified.length}` : ''}${failed ? `, nieudane: ${failed}` : ''}${replies ? `, odpowiedzi nieudane: ${replies}` : ''}${errors.length ? ` — ${errors.join('; ')}` : ''}${rs.resolveOnly ? `; ponowione ${String(rs.resolveOnly).slice(0, 16).replace('T', ' ')}` : ''}`);
     } else if (o.resolve && o.resolve.skipped && /^not pushed/.test(o.resolve.skipped)) checks.push(`- ${pr}: wątki nie rozwiązane - commit nie jest na origin`);
-    if (r.reviewReport || (o.keptReports || []).length) review.push(`- ${pr}: ${(o.keptReports || [])[0] || r.reviewReport} — naprawione ${r.reviewFindingsFixed || 0}, pozostawione ${r.reviewFindingsLeft || 0}`);
+    // The self-review scaled to the fix (fix-agent.md step 4): a sub-agent's report, the fix agent's
+    // own read of a small diff, or none for a run that changed no code before the gate.
+    if (r.review === 'inline') review.push(`- ${pr}: przegląd w agencie (mała zmiana${r.reviewLines ? `, ${r.reviewLines} linii` : ''}) — naprawione ${r.reviewFindingsFixed || 0}, pozostawione ${r.reviewFindingsLeft || 0}`);
+    else if (r.review === 'skipped') review.push(`- ${pr}: pominięty — brak zmian kodu przed gate'em`);
+    else if (r.reviewReport || (o.keptReports || []).length) review.push(`- ${pr}: ${(o.keptReports || [])[0] || r.reviewReport} — naprawione ${r.reviewFindingsFixed || 0}, pozostawione ${r.reviewFindingsLeft || 0}`);
     if (t.heldBy) notes.push(`- ${pr}: gałąź była wybrana w \`${t.heldBy}\` — uruchom tam \`git pull --rebase\`.`);
     if (o.mainModulesLost) modules.push(`- ${pr}: ${o.mainModulesLost}`);
     else if (t.launch && t.launch.mainBroken) modules.push(`- ${pr}: ${typeof t.launch.mainBroken === 'string' ? t.launch.mainBroken : 'node_modules głównego checkoutu jest niekompletne lub go brak'}`);
@@ -270,6 +292,18 @@ function render(options, deps = {}) {
     const verified = run(path.join(__dirname, 'restack.cjs'), ['--action=verify', `--run=${options.run}`]) || {};
     for (const b of verified.broken || []) stacks.push(`- ${b.child} nie siedzi na ${b.parent}: \`${b.command}\` — albo \`/doh:restack ${b.child}\``);
   }
+  // Whether each stack's bottom still merges into its base, read now: on 2026-11-18 and 11-25 the
+  // user found "part-1 ma konflikty z masterem" after the run.
+  if (options.verify === 'yes') {
+    const project = data.project || path.dirname(options.run);
+    const check = deps.baseMerge || ((b, base) => require('./stack-preflight.cjs').baseMerge(project, { branch: b, base, fetch: true }));
+    for (const b of bottomsOf(data)) {
+      const m = check(b.branch, b.base);
+      if (m.merges === true) stacks.push(`- ${b.branch} łączy się z ${b.base} bez konfliktów`);
+      else if (m.merges === false) stacks.push(`- ${b.branch} MA KONFLIKTY z ${b.base}${(m.files || []).length ? `: ${m.files.slice(0, 8).join(', ')}${m.files.length > 8 ? ` +${m.files.length - 8}` : ''}` : ''} — \`/doh:restack ${b.branch}\``);
+      else stacks.push(`- ${b.branch}: nie sprawdzono, czy łączy się z ${b.base} (${m.reason || 'git merge-tree'})`);
+    }
+  }
   lines.push(...section('Stos', stacks));
   lines.push(...section('Uwagi', notes));
   return `${lines.join('\n')}\n`;
@@ -285,6 +319,6 @@ function main() {
   }
 }
 
-module.exports = { parseArgs, render, impactLines, distinctTails, sharedPrefix, partRanges };
+module.exports = { parseArgs, render, impactLines, distinctTails, sharedPrefix, partRanges, bottomsOf };
 
 if (require.main === module) main();

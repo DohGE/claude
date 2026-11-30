@@ -17,9 +17,12 @@
 // Usage:
 //   node stack-preflight.cjs --run=<fixpr-run-*.json> [--write=yes|no]
 // Prints one JSON object: { targets: [{ branch, leaks: [{ path, from, importers }], restore:
-// [{ path, from }], unresolved }], leakCount, warnings, errors }. `restore` adds the leaks of the
-// parts below that the part's tree still lacks. --write=yes (the default) stores `leaks` and
-// `restore` of each target in the run file.
+// [{ path, from }], unresolved }], leakCount, bottoms: [{ branch, base, merges, files }],
+// baseConflicts, warnings, errors }. `restore` adds the leaks of the parts below that the part's
+// tree still lacks. `bottoms`: each stack's bottom (and each `keep-base` target) checked against
+// origin/<base>; `merges: false` names the conflicting files, `null` is no answer, and
+// `baseConflicts` lists the bottoms that no longer merge. --write=yes (the default) stores `leaks`
+// and `restore` of each target, and `baseMerge` of each bottom, in the run file.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -169,6 +172,22 @@ function findLeaks(project, { base, stack, above = [], refOf = (b) => `origin/${
   return result;
 }
 
+// Whether a stack's bottom still merges into its base: `git merge-tree --write-tree` (git 2.38+)
+// merges the two tips in memory, touching no checkout. Exit 0 merges, 1 conflicts (the names of
+// the conflicting files follow the tree id), anything else is no answer. On 2026-11-18 and
+// 2026-11-25 the user found "part-1 ma konflikty z masterem" after the run: every part was then
+// moved and gated again (1h13 with three conflict agents; about a day with four). Checked before
+// the agents start, the run restacks first and the fixes land once.
+function baseMerge(project, { branch, base, refOf = (b) => `origin/${b}`, fetch = false }) {
+  if (fetch) git(project, ['fetch', '--quiet', 'origin', base, branch]);
+  const res = git(project, ['merge-tree', '--write-tree', '--name-only', '--no-messages', refOf(base), refOf(branch)]);
+  const out = { branch, base };
+  const lines = res.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (res.ok) return { ...out, merges: true, files: [] };
+  if (lines.length > 0 && /^[0-9a-f]{40,64}$/.test(lines[0]) && !res.err) return { ...out, merges: false, files: [...new Set(lines.slice(1))] };
+  return { ...out, merges: null, files: [], reason: res.err.split(/\r?\n/)[0] || 'git merge-tree gave no answer' };
+}
+
 // Every stack of a fixPr run (pr-comments.cjs), its targets' leaks written back into the run file.
 function preflightRun(runFile, { refOf, write = true } = {}) {
   const run = JSON.parse(fs.readFileSync(runFile, 'utf8'));
@@ -195,11 +214,24 @@ function preflightRun(runFile, { refOf, write = true } = {}) {
     out.warnings.push(...found.warnings);
     out.errors.push(...found.errors);
   }
+  // Each stack's bottom, and each target keeping its base for parts above it the run does not
+  // name: does it still merge into its base (fetched above)?
+  const bottoms = [...new Set([...stacks.filter((s) => s.length > 1).map((s) => s[0]), ...targets.filter((t) => t.landing === 'keep-base').map((t) => t.branch)])];
+  out.bottoms = [];
+  for (const branch of bottoms) {
+    const target = byBranch.get(branch);
+    const base = target && target.pr ? target.pr.base : null;
+    if (!base) continue;
+    if (!refOf && !stacks.some((s) => s[0] === branch && s.length > 1)) git(project, ['fetch', '--quiet', 'origin', base, branch]);
+    out.bottoms.push(baseMerge(project, { branch, base, ...(refOf ? { refOf } : {}) }));
+  }
+  out.baseConflicts = out.bottoms.filter((b) => b.merges === false).map((b) => b.branch);
   if (write) {
     for (const t of out.targets) {
       const target = byBranch.get(t.branch);
       if (target) Object.assign(target, { leaks: t.leaks, restore: t.restore });
     }
+    for (const b of out.bottoms) byBranch.get(b.branch).baseMerge = { base: b.base, merges: b.merges, files: b.files };
     fs.writeFileSync(runFile, `${JSON.stringify(run, null, 1)}\n`, 'utf8');
   }
   return out;
@@ -217,6 +249,6 @@ function main() {
   process.exit(result.errors.length ? 1 : 0);
 }
 
-module.exports = { parseArgs, findLeaks, preflightRun, candidatesOf, importsOf, looseJson };
+module.exports = { parseArgs, findLeaks, preflightRun, baseMerge, candidatesOf, importsOf, looseJson };
 
 if (require.main === module) main();

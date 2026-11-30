@@ -23,7 +23,7 @@ const bootstrapTimeoutMs = 10 * 60 * 1000;
 const depsModes = ['auto', 'install', 'link'];
 
 function parseArgs(argv) {
-  const args = { action: 'add', branch: '', project: process.cwd(), worktree: '', bootstrap: true, deps: 'auto', resume: false };
+  const args = { action: 'add', branch: '', project: process.cwd(), worktree: '', bootstrap: true, deps: 'auto', resume: false, base: '' };
   const unknown = [];
   for (const arg of argv) {
     if (arg === '--no-bootstrap') {
@@ -41,10 +41,11 @@ function parseArgs(argv) {
     else if (m[1] === 'worktree') args.worktree = m[2];
     else if (m[1] === 'deps') args.deps = m[2];
     else if (m[1] === 'resume' && ['yes', 'no'].includes(m[2])) args.resume = m[2] === 'yes';
+    else if (m[1] === 'base') args.base = m[2].trim();
     else unknown.push(arg);
   }
   if (unknown.length > 0) {
-    throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --action, --branch, --project, --worktree, --deps, --resume=yes|no, --no-bootstrap).`);
+    throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --action, --branch, --project, --worktree, --deps, --resume=yes|no, --base, --no-bootstrap).`);
   }
   if (!['add', 'remove'].includes(args.action)) {
     throw new Error(`Unknown --action=${args.action} (expected add|remove).`);
@@ -247,6 +248,68 @@ function branchState(project, branch) {
   if (behind === 0) return { state: 'ahead', ahead, behind };
   return { state: 'diverged', ahead, behind };
 }
+
+// The local commits origin/<branch> lacks, sorted by whether they are work that exists nowhere else.
+// On 2026-11-24 and 2026-11-27 a branch was refused for "22 unpushed commits": the local branch, in
+// a task's worktree, was a stale copy from before a rebase - 21 commits already in the base through
+// squash-merged pull requests, and the old version of its own commit. The user finally wrote "porzuć
+// commity i napraw pull request". A commit is
+//   contained - reachable from origin/<base>, or the same patch (`git cherry`, patch-id) is in
+//               origin/<base> or origin/<branch>;
+//   rewritten - only with `rewritten: true` (a diverged branch, whose origin was rewritten): a commit
+//               of origin/<branch>, or a squash `<subject> (#N)` of origin/<base>, has its subject and
+//               was made no earlier - the pre-rebase copy of it. A newer local commit under an older
+//               subject (a stopped run's rebased, unpushed CR) stays real;
+//   real      - anything else, named in the refusal.
+// A merge commit is no work of its own when every parent it adds is contained or rewritten.
+// `base` defaults to origin/HEAD. null when git cannot say.
+function classifyAhead(project, branch, base, { rewritten = false } = {}) {
+  const local = `refs/heads/${branch}`;
+  const remote = `refs/remotes/origin/${branch}`;
+  const baseRef = [base ? `refs/remotes/origin/${base}` : null, 'refs/remotes/origin/HEAD'].find((r) => r && refExists(project, r)) || null;
+  const listed = tryGit(project, ['log', '--topo-order', '--reverse', '--format=%H%x09%ct%x09%P%x09%s', local, `^${remote}`]);
+  if (listed === null) return null;
+  const commits = listed.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [sha, time, parents, ...subject] = line.split('\t');
+    return { sha, time: Number(time), parents: parents ? parents.split(' ') : [], subject: subject.join('\t') };
+  });
+  const outsideBase = new Set(baseRef ? (tryGit(project, ['rev-list', local, `^${remote}`, `^${baseRef}`]) || '').split(/\r?\n/).filter(Boolean) : commits.map((c) => c.sha));
+  const samePatch = new Set();
+  for (const upstream of [remote, baseRef].filter(Boolean)) {
+    for (const line of (tryGit(project, ['cherry', upstream, local]) || '').split(/\r?\n/)) {
+      const m = line.match(/^-\s+([0-9a-f]+)/);
+      if (m) samePatch.add(m[1]);
+    }
+  }
+  // Subjects origin holds again, each with the newest time it was made: a squash keeps the pull
+  // request's title with " (#N)" appended.
+  const again = new Map();
+  if (rewritten) {
+    const sources = [[remote, local], ...(baseRef ? [[baseRef, local]] : [])];
+    for (const [ref, other] of sources) {
+      const fork = tryGit(project, ['merge-base', ref, other]);
+      const log = tryGit(project, ['log', '--first-parent', '-n', '3000', '--format=%ct%x09%s', fork ? `${fork}..${ref}` : ref]) || '';
+      for (const line of log.split(/\r?\n/).filter(Boolean)) {
+        const [time, ...rest] = line.split('\t');
+        const subject = rest.join('\t').replace(/\s+\(#\d+\)$/, '').trim();
+        again.set(subject, Math.max(again.get(subject) || 0, Number(time)));
+      }
+    }
+  }
+  const verdict = new Map();
+  const out = { total: commits.length, contained: [], rewritten: [], real: [] };
+  for (const c of commits) {
+    let kind = 'real';
+    if (!outsideBase.has(c.sha) || samePatch.has(c.sha)) kind = 'contained';
+    else if (c.parents.length > 1) kind = c.parents.every((p) => !verdict.has(p) || verdict.get(p) !== 'real') ? 'contained' : 'real';
+    else if (rewritten && again.has(c.subject.trim()) && again.get(c.subject.trim()) >= c.time) kind = 'rewritten';
+    verdict.set(c.sha, kind);
+    out[kind].push({ sha: c.sha, subject: c.subject });
+  }
+  return out;
+}
+
+const namedCommits = (list, max = 5) => `${list.slice(0, max).map((c) => `${c.sha.slice(0, 9)} ${c.subject}`).join('; ')}${list.length > max ? `; +${list.length - max} more` : ''}`;
 
 // Which package manager the project is pinned to, decided by the lockfile it
 // committed. `null` means there is no lockfile at all: nothing to install from,
@@ -960,13 +1023,25 @@ function checkoutWorktree(options, project) {
   // The run's own branch of a branch the user has checked out, holding the commit a stopped run
   // made and never pushed: checked out again as it is (--resume=yes only).
   let ownKept = false;
-  if (held) {
-    // Two working copies of one branch diverge silently, so the run's copy is a branch of its own.
-    if (state === 'ahead' || state === 'diverged') {
-      result.errors.push(`Branch ${branch} is checked out in ${held} and holds ${ahead} commit(s) origin/${branch} does not have. Push them (or drop them) first: a fix made beside them would leave them behind.`);
+  // Local commits origin lacks, on a branch held elsewhere or diverged from origin: a stale copy
+  // whose every commit is already on origin (classifyAhead) is left as it is, and the run works
+  // from origin/<branch> on a branch of its own. Real work refuses the branch, by name.
+  let staleCopy = null;
+  if ((held && (state === 'ahead' || state === 'diverged')) || (!held && state === 'diverged' && !resume)) {
+    const sorted = classifyAhead(project, branch, options.base, { rewritten: state === 'diverged' });
+    const real = sorted ? sorted.real : [];
+    if (!sorted || real.length > 0) {
+      const named = sorted ? ` - ${real.length} of them exist nowhere else: ${namedCommits(real)}` : '';
+      result.errors.push(held
+        ? `Branch ${branch} is checked out in ${held} and holds ${ahead} commit(s) origin/${branch} does not have${named}. Push them (or drop them) first: a fix made beside them would leave them behind.`
+        : `Branch ${branch} and origin/${branch} have diverged (${ahead} local, ${behind} remote commit(s))${named}. Reconcile them yourself - rebasing or merging on your behalf is not this skill's call.`);
       return result;
     }
-    if (state === 'in-sync' || state === 'behind') {
+    staleCopy = sorted;
+  }
+  if (held || staleCopy) {
+    // Two working copies of one branch diverge silently, so the run's copy is a branch of its own.
+    if (state === 'in-sync' || state === 'behind' || staleCopy) {
       own = ownBranchFor(branch);
       if (worktreeHolding(project, own)) {
         result.errors.push(`${own} is checked out in ${worktreeHolding(project, own)}: another run of ${branch} is still going, or its worktree was left behind. Remove that worktree first.`);
@@ -982,9 +1057,15 @@ function checkoutWorktree(options, project) {
           return result;
         } else tryGit(project, ['branch', '-D', own]);
       }
-      result.heldBy = held;
       result.localBranch = own;
-      result.warnings.push(`Branch ${branch} is checked out in ${held}; the fixes are made on ${own} (from origin/${branch}) and pushed to origin/${branch}. Your checkout's ${branch} then lags origin: git pull --rebase there once the run is done.`);
+      if (held) {
+        result.heldBy = held;
+        if (!staleCopy) result.warnings.push(`Branch ${branch} is checked out in ${held}; the fixes are made on ${own} (from origin/${branch}) and pushed to origin/${branch}. Your checkout's ${branch} then lags origin: git pull --rebase there once the run is done.`);
+      }
+      if (staleCopy) {
+        result.staleCopy = { contained: staleCopy.contained.length, rewritten: staleCopy.rewritten.length };
+        result.warnings.push(`The local ${branch}${held ? ` checked out in ${held}` : ''} is a stale copy: its ${ahead} commit(s) origin/${branch} lacks are all on origin already (${staleCopy.contained.length} in ${options.base ? `origin/${options.base}` : 'the base'} or origin/${branch}, ${staleCopy.rewritten.length} older version(s) of commits origin holds again). It is left as it is; the fixes are made on ${own} from origin/${branch} and pushed there. Drop the copy once nothing in it is wanted: ${held ? `git -C "${held}" reset --hard origin/${branch}` : `git branch -f ${branch} origin/${branch}`}.`);
+      }
     }
   }
 
@@ -998,7 +1079,9 @@ function checkoutWorktree(options, project) {
   }
   // A stopped run's commit rebased and never pushed: origin no longer matches it, and the landing
   // pushes it with the lease pinned to where origin stood when the run began.
-  if (state === 'diverged' && resume) {
+  if (staleCopy) {
+    // worked from origin on the run's own branch, above
+  } else if (state === 'diverged' && resume) {
     result.warnings.push(`${branch} and origin/${branch} have diverged (${ahead} local, ${behind} remote commit(s)): the stopped run's local branch is checked out as it is; only its landing pushes it, with the lease.`);
   } else if (state === 'diverged') {
     result.errors.push(`Branch ${branch} and origin/${branch} have diverged (${ahead} local, ${behind} remote commit(s)). Reconcile them yourself - rebasing or merging on your behalf is not this skill's call.`);
@@ -1066,7 +1149,7 @@ function checkoutWorktree(options, project) {
     }
     result.warnings.push(`Fast-forwarded ${branch} onto origin/${branch} (${behind} commit(s)).`);
   }
-  if (state === 'ahead') {
+  if (state === 'ahead' && !own) {
     result.warnings.push(`${branch} carries ${ahead} commit(s) that origin does not have; they will be pushed along with the fixes.`);
   }
   return result;
@@ -1216,7 +1299,7 @@ module.exports = {
   parseArgs, worktreePathFor, worktreesDirFor, worktreeHolding, branchState, refExists,
   detectPackageManager, installDependencies, installFailure, copyEnvFiles, copyLocalFiles, isLocalConfig,
   linkDependencies, provideDependencies, copyDohConfig, keepReports, dependencyHealth, mainModulesHealth,
-  add, remove, git, tryGit, removeEmptyDir, leftoverVerdict, ownBranchFor,
+  add, remove, git, tryGit, removeEmptyDir, leftoverVerdict, ownBranchFor, classifyAhead,
   runBounded, removeTree, clearDependencyFolder, withRepoLock,
   trackedChanges, installArtefacts, restoreInstallArtefacts, discardInstallArtefacts, ownChanges, knownArtefact,
 };

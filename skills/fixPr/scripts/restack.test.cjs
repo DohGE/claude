@@ -593,6 +593,55 @@ test('--resume=yes takes the stopped part\'s worktree down and climbs on above i
   assert.match(again.errors.join(' '), /nothing to resume/i);
 });
 
+// Contract with checks.cjs: `gate: "timeout"` is "not proven, not broken". Two adapt and landing
+// agents of 2026-11-17..30 were spawned for timeouts alone.
+test('a gate that timed out after the move puts the part back and is no red gate: no adapt brief', (t) => {
+  const s = stack(t);
+  git(s.work, 'switch', '-q', 'part-1');
+  commit(s.work, 'one.txt', 'part one, fixed\n', 'CR 1');
+  git(s.work, 'push', '-q', 'origin', 'part-1');
+  const result = restack.land(
+    { worktree: s.tree, branch: 'part-2', parent: 'part-1', parentTipAtStart: s.tips.a1, remoteTipAtStart: s.tips.b1, gate: 'yes', push: 'yes', checksDir: path.join(s.tree, '..', 'checks') },
+    { runGate: () => ({ gate: 'timeout', steps: [{ label: 'lint', status: 'passed' }, { label: 'unit tests', status: 'failed', timedOut: true, logPath: '/x/test.log', errorsPath: '/x/test.errors.log' }] }) },
+  );
+  assert.strictEqual(result.status, 'gate-timeout');
+  assert.strictEqual(git(s.tree, 'rev-parse', 'HEAD'), s.tips.b2);
+  assert.strictEqual(result.pushed, false);
+  assert.strictEqual(result.briefVars, undefined, 'no agent gets a timeout as red code');
+  const compact = restack.compactPart(result);
+  assert.deepStrictEqual(compact.redSteps, []);
+  assert.deepStrictEqual(compact.timedOutSteps, [{ label: 'unit tests', logPath: '/x/test.log' }]);
+});
+
+test('a climb stops at a timed-out part without an agent, takes its worktree down, and --resume=yes runs it again', (t) => {
+  const dir = fs.realpathSync(tempDir(t, 'fpc-timeout-'));
+  const removed = [];
+  const calls = [];
+  let timeouts = 1;
+  const deps = {
+    tips: { base: 'm0', p1: 't1', p2: 't2', p3: 't3' },
+    discover: () => ({ stack: ['p1', 'p2', 'p3'], base: 'base', prs: {}, warnings: [] }),
+    worktree: { add: ({ branch }) => ({ worktree: `/w/${branch}`, errors: [] }), remove: ({ branch }) => { removed.push(branch); return { removed: true, warnings: [] }; } },
+    land: (o) => {
+      calls.push([o.branch, o.parentTipAtStart]);
+      if (o.branch === 'p2' && timeouts-- > 0) return { status: 'gate-timeout', oldParentTip: 't1', gate: { gate: 'timeout', steps: [{ label: 'build', status: 'failed', timedOut: true, logPath: '/l/build.log' }] } };
+      return { status: 'landed', commit: `n-${o.branch}`, pushed: true, rebased: true };
+    },
+  };
+  const options = { project: dir, stack: ['p1', 'p2', 'p3'], push: 'yes', gate: 'yes', ontoBase: 'yes', checksDir: path.join(dir, 'checks') };
+  const first = restack.stackAction(options, deps);
+  const part = first.parts[1];
+  assert.deepStrictEqual([part.status, part.worktree, part.agentPrompt], ['gate-timeout', null, undefined]);
+  assert.deepStrictEqual(part.timedOutSteps, [{ label: 'build', logPath: '/l/build.log' }]);
+  assert.deepStrictEqual(first.waiting, ['p3']);
+  assert.deepStrictEqual(removed, ['p1', 'p2']);
+  calls.length = 0;
+  const again = restack.stackAction({ ...options, resume: 'yes' }, deps);
+  assert.strictEqual(again.retried, 'p2');
+  assert.deepStrictEqual(calls, [['p2', 't1'], ['p3', 't2']], 'p2 moves off where p1 stood before the climb');
+  assert.deepStrictEqual(again.parts.map((p) => p.status), ['landed', 'landed']);
+});
+
 test('--resume=yes refuses while the stopped part does not sit on its parent', (t) => {
   const dir = fs.realpathSync(tempDir(t, 'fpc-resume-'));
   const checksDir = path.join(dir, 'checks');

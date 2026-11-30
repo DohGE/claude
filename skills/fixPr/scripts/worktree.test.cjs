@@ -51,8 +51,9 @@ test('branchState reads its counts through countOf, so a failed one is not in-sy
 test('parseArgs defaults, parses and refuses unknown flags', () => {
   assert.deepStrictEqual(
     wt.parseArgs(['--action=add', '--branch=feat/a', '--project=/tmp/x']),
-    { action: 'add', branch: 'feat/a', project: '/tmp/x', worktree: '', bootstrap: true, deps: 'auto', resume: false },
+    { action: 'add', branch: 'feat/a', project: '/tmp/x', worktree: '', bootstrap: true, deps: 'auto', resume: false, base: '' },
   );
+  assert.strictEqual(wt.parseArgs(['--branch=a', '--base=master']).base, 'master');
   assert.strictEqual(wt.parseArgs(['--branch=a', '--resume=yes']).resume, true);
   assert.throws(() => wt.parseArgs(['--branch=a', '--resume=maybe']), /Unknown argument/);
   assert.strictEqual(wt.parseArgs(['--branch=a', '--no-bootstrap']).bootstrap, false);
@@ -136,6 +137,70 @@ test('add still refuses a checked-out branch that holds commits origin does not 
   const result = wt.add({ project: dir, branch: 'main', bootstrap: false });
   assert.strictEqual(result.created, false);
   assert.match(result.errors[0], /checked out in .* 1 commit/);
+});
+
+// A commit made at a given time, so "made no earlier" does not depend on the clock's second.
+function commitAt(dir, file, content, message, seconds) {
+  fs.writeFileSync(path.join(dir, file), content);
+  run(dir, ['add', '.']);
+  const at = `${1767225600 + seconds} +0000`;
+  execFileSync('git', ['-C', dir, 'commit', '-q', '-m', message], { env: { ...process.env, GIT_COMMITTER_DATE: at, GIT_AUTHOR_DATE: at }, stdio: 'ignore' });
+}
+
+// 2026-11-24 and 2026-11-27: a task worktree held a pre-rebase copy of the branch - commits other
+// pull requests had squash-merged into the base, and the old version of its own commit - and the
+// run refused it for "22 unpushed commits" until the user said to drop them.
+function staleCopy(t) {
+  const dir = makeRepo(t);
+  run(dir, ['checkout', '-q', '-b', 'stale']);
+  commitAt(dir, 'o.txt', 'o\n', 'feat(Y): other', 10);
+  commitAt(dir, 'z.txt', 'a\n', 'feat(Z): third', 20);
+  commitAt(dir, 'f.txt', 'v1\n', 'feat(X): part', 30);
+  run(dir, ['checkout', '-q', 'main']);
+  commitAt(dir, 'o.txt', 'o\n', 'feat(Y): other (#5)', 40);
+  commitAt(dir, 'z.txt', 'a\nb\n', 'feat(Z): third (#6)', 50);
+  fakeRemoteBranch(dir, 'main', 'main');
+  run(dir, ['checkout', '-q', '-b', 'rebased']);
+  commitAt(dir, 'f.txt', 'v2\n', 'feat(X): part', 60);
+  fakeRemoteBranch(dir, 'feat', 'rebased');
+  run(dir, ['checkout', '-q', '-b', 'feat', 'stale']);
+  return dir;
+}
+
+test('a stale pre-rebase copy checked out elsewhere is left as it is, and the run works from origin', (t) => {
+  const dir = staleCopy(t);
+  const sorted = wt.classifyAhead(dir, 'feat', 'main', { rewritten: true });
+  assert.deepStrictEqual([sorted.total, sorted.contained.length, sorted.rewritten.length, sorted.real], [3, 1, 2, []]);
+  const result = wt.add({ project: dir, branch: 'feat', base: 'main', bootstrap: false });
+  assert.deepStrictEqual(result.errors, []);
+  assert.strictEqual(result.localBranch, 'doh-fixpr/feat');
+  assert.deepStrictEqual(result.staleCopy, { contained: 1, rewritten: 2 });
+  assert.ok(result.warnings.some((w) => /stale copy/.test(w) && /reset --hard origin\/feat/.test(w)), result.warnings.join('\n'));
+  assert.strictEqual(fs.readFileSync(path.join(result.worktree, 'f.txt'), 'utf8').replace(/\r\n/g, '\n'), 'v2\n', 'origin\'s version');
+  assert.strictEqual(run(dir, ['rev-parse', 'feat']), run(dir, ['rev-parse', 'stale']), 'the copy untouched');
+});
+
+test('a stale copy holding one commit that exists nowhere else is refused, naming that commit', (t) => {
+  const dir = staleCopy(t);
+  commitAt(dir, 'mine.txt', 'm\n', 'wip: mine', 70);
+  const result = wt.add({ project: dir, branch: 'feat', base: 'main', bootstrap: false });
+  assert.strictEqual(result.created, false);
+  assert.match(result.errors[0], /4 commit\(s\).* 1 of them exist nowhere else: [0-9a-f]{9} wip: mine/);
+});
+
+test('a rebased local commit newer than origin\'s same-named one is real work, not a stale copy', (t) => {
+  const dir = makeRepo(t);
+  fakeRemoteBranch(dir, 'main', 'main');
+  run(dir, ['checkout', '-q', '-b', 'feat']);
+  commitAt(dir, 'f.txt', 'v1\n', 'feat(X): CR', 10);
+  fakeRemoteBranch(dir, 'feat', 'feat');
+  run(dir, ['reset', '-q', '--hard', 'main']);
+  commitAt(dir, 'f.txt', 'v2\n', 'feat(X): CR', 20);
+  run(dir, ['checkout', '-q', 'main']);
+  const sorted = wt.classifyAhead(dir, 'feat', 'main', { rewritten: true });
+  assert.strictEqual(sorted.real.length, 1);
+  const result = wt.add({ project: dir, branch: 'feat', base: 'main', bootstrap: false });
+  assert.match(result.errors[0], /diverged.*exist nowhere else: [0-9a-f]{9} feat\(X\): CR/);
 });
 
 test('remove deletes the run\'s own branch once origin holds its commits', (t) => {

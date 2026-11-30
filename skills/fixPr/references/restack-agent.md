@@ -22,8 +22,11 @@ code of this branch that uses what the parts below changed (a rename, a removed 
 signature). Adapting it is your work.
 {{/if}}
 Work only inside `{{ROOT}}`, and never `cd` anywhere: every command takes `git -C "{{ROOT}}"` or an
-absolute path (a shell left in `{{ROOT}}` holds the folder open, and its removal then fails; a hook
-refuses such a `cd`, and a shell read of the worktree too - use Read, Grep and Glob).
+absolute path (a shell left in `{{ROOT}}` holds the folder open, and its removal then fails). A hook
+refuses such a `cd`, and `ls`, `cat`, `head`, `tail`, `sed`, `grep`, `wc` or `find` on a `{{ROOT}}`
+path: use Read, Grep and Glob. `{{ROOT}}` is outside the session's working directory, so Edit
+refuses a file you have not read with Read. No `python` (not installed); a script longer than one
+line goes to a file run with `node`, never an inline `node -e` with quotes.
 {{#if PARENT_CHANGES!=none}}
 
 What the fix agents of the parts below removed, renamed or re-signed that this branch still uses
@@ -112,6 +115,9 @@ while it runs.
    commit{{/if}}{{#if MODE!=adapt}}your resolution broke{{/if}} - nothing else; at most two more passes. A red typecheck skips the
    tests and the build: repair it, and the next pass runs them. Still red →
    `git -C "{{ROOT}}" reset --hard <before>` and end with the `error` JSON.
+   `timeout` (every failed step timed out, already run twice by the script) is not red: repair
+   nothing, run no other pass, push nothing, leave the worktree as it is and end with the `error`
+   JSON, `gate: "timeout"`, naming each timed-out step and its `logPath`.
 5. Push, only when `{{PUSH}}` is `yes`:
    `node "{{SKILL_DIR}}/scripts/restack.cjs" --action=push --worktree="{{ROOT}}" --branch={{BRANCH}} --lease={{LEASE}}`
    (a `--force-with-lease={{BRANCH}}:{{LEASE}}` push that retries a transient GitHub failure). A
@@ -131,4 +137,4 @@ Your final message IS one of these JSON objects - alone, no text before or after
 SubagentStop hook sends a message with prose back once):
 
 - `{"type":"result","mode":"{{MODE}}","rebased":true,"pushed":<bool>,"commit":"<HEAD sha>","resolvedFiles":["<path>",…],"adapted":["<path>",…],"gate":"green|green-no-tests|skipped","summary":"<in {{LANGUAGE}}: per file, what each side changed and how you combined them; what you adapted; the push>"}`
-- `{"type":"error","report":"<in {{LANGUAGE}}: the file and why it could not be resolved, or the red step; the state of the worktree>","resolvedFiles":["<path>",…]}`
+- `{"type":"error","report":"<in {{LANGUAGE}}: the file and why it could not be resolved, or the red or timed-out step; the state of the worktree>","gate":"red|timeout|null","resolvedFiles":["<path>",…]}`

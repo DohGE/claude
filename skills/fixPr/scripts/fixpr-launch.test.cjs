@@ -72,6 +72,50 @@ test('a held part above the bottom gets its place in the slot queue, and a refus
   assert.throws(() => launch.launch({ run: file, branch: 'nope' }, { run: () => ({}) }), /not a target/);
 });
 
+// 2026-11-17..30: a pull request with no open comments got an agent only to run the gate - 194
+// minutes ending in error, 61 minutes committing nothing.
+test('a target with nothing to fix and CI green on its head gets no agent; red or unknown CI keeps it', (t) => {
+  const { dir, file } = runFile(t);
+  fs.writeFileSync(file, JSON.stringify({
+    project: dir,
+    stacks: [],
+    targets: ['a', 'b', 'c'].map((b) => ({
+      branch: b, pr: { number: 7, title: 't', url: 'u', base: 'master' }, commitMessage: 'feat(X): CR', commitPrefix: 'feat(X)',
+      commentsPath: path.join(dir, `${b}.json`), reportPath: path.join(dir, `${b}.md`), promptPath: path.join(dir, `${b}-prompt.md`),
+      checksDir: path.join(dir, `${b}-checks`), landing: b === 'c' ? 'hold' : 'rebase', counts: { candidates: 0 }, stack: { parent: b === 'c' ? 'a' : null, allAbove: [] },
+    })),
+  }));
+  const states = { a: 'success', b: 'failure', c: 'success' };
+  const calls = [];
+  const run = (script, args) => {
+    calls.push([path.basename(script), ...args]);
+    if (path.basename(script) === 'ci-status.cjs') {
+      const b = args.find((x) => x.startsWith('--branches=')).slice(11);
+      return { branches: [{ branch: b, sha: `sha-${b}`, state: states[b] }], warnings: [], errors: [] };
+    }
+    return { worktree: path.join(dir, 'wt'), installed: true, errors: [] };
+  };
+  const a = launch.launch({ run: file, branch: 'a' }, { run });
+  assert.deepStrictEqual(a.skipped, { reason: 'no-comments-ci-green', sha: 'sha-a' });
+  assert.strictEqual(a.promptPath, undefined, 'no brief, no agent');
+  assert.ok(!calls.some((c) => c[0] === 'worktree.cjs'), 'no worktree for a target that lands on its own');
+  const result = JSON.parse(fs.readFileSync(a.resultPath, 'utf8'));
+  assert.deepStrictEqual([result.type, result.committed, result.verdicts, result.skipped.sha], ['result', false, [], 'sha-a']);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).targets[0].launch.skipped, { reason: 'no-comments-ci-green', sha: 'sha-a' });
+  const b = launch.launch({ run: file, branch: 'b' }, { run });
+  assert.strictEqual(b.skipped, undefined);
+  assert.strictEqual(b.ci, 'failure');
+  assert.ok(b.promptPath, 'a red CI gets its agent');
+  calls.length = 0;
+  const c = launch.launch({ run: file, branch: 'c' }, { run });
+  assert.ok(c.skipped && c.worktree, 'a held part keeps its worktree for its landing');
+  assert.ok(calls.some((x) => x[0] === 'worktree.cjs' && x.includes('--base=master')));
+  assert.strictEqual(c.promptPath, undefined);
+  calls.length = 0;
+  launch.launch({ run: file, branch: 'a', resume: 'yes' }, { run });
+  assert.ok(!calls.some((x) => x[0] === 'ci-status.cjs'), 'a resumed launch takes its worktree as it is');
+});
+
 // 2026-11-18: the orchestrator died; what each launch was given (push, language) and made was in
 // no file, and its registered worktrees refused every add.
 test('a launch keeps what it was given and made in the run file, and --resume takes the stopped run\'s worktree', (t) => {
