@@ -1250,6 +1250,16 @@ test('hook: a walker of a branch review keeps the shell for the doh scripts only
   assert.match(refused.stderr, /używa Bash tylko do skryptów doh/);
   assert.strictEqual(bash(`node "${path.join(__dirname, 'wait-part.cjs').split(path.sep).join('/')}" --help`, 'walker1').status, 0, 'a doh script runs');
   assert.strictEqual(bash("sed -n '2p' src/a.ts", 'walker1').status, 0, 'a line Read cuts short');
+  const doh = (name) => path.join(__dirname, name).split(path.sep).join('/');
+  assert.strictEqual(bash(`node "${doh('wait-part.cjs')}" --help 2>&1 | tail -15`, 'walker1').status, 0, 'a script\'s output cut by a filter');
+  assert.strictEqual(bash(`node "${doh('wait-part.cjs')}" --help | head -n 5`, 'walker1').status, 0);
+  assert.strictEqual(bash('tail -15 src/notes.ts', 'walker1').status, 2, 'a filter that reads a file of its own');
+  assert.strictEqual(bash('head -n 5', 'walker1').status, 2, 'a filter with nothing piped into it');
+  assert.strictEqual(bash(`node "${doh('../../fixPr/scripts/symbol-uses.cjs')}" --root="${r.project}" --names=x --worktree=no`, 'walker1').status, 0, 'the script the walk rules name');
+  assert.strictEqual(bash(`node "${doh('../../fixPr/scripts/checks.cjs')}"`, 'walker1').status, 2, 'no other script of another skill');
+  const ranged = bash("sed -n '8,21p;30p' src/a.ts | cut -c1-200", 'walker1');
+  assert.strictEqual(ranged.status, 2);
+  assert.match(ranged.stderr, /Zamiast tego sed, w jednej wiadomości: Read \S+src\/a\.ts \(offset 8, limit 14\); Read \S+src\/a\.ts \(offset 30, limit 1\)/);
   assert.strictEqual(bash('grep -n "x" src/notes.ts', 'other-agent').status, 0, 'an agent that read no bundle of the run');
   assert.strictEqual(bash('grep -n "x" src/notes.ts', undefined).status, 0, 'the conversation itself');
 });
@@ -1299,6 +1309,40 @@ test('an OK that points at another instruction\'s finding of the part becomes a 
   assert.strictEqual(lines[11], '[x] general#2 — OK (L5; to samo co accessibility#29)', 'no finding of the part names it: left to the check');
   assert.deepStrictEqual(fixes, ['architecture#9: OK odsyłające do code-quality#1 zamienione na NARUSZENIE, adres dopisany do pola Reguła tego znaleziska']);
   assert.deepStrictEqual(foldDeferrals('no block').fixes, []);
+});
+
+test('a NARUSZENIE on the lines of one finding joins that finding\'s Reguła', () => {
+  const { bindViolations } = require('./check-part.cjs');
+  const part = [
+    '## src/a.ts',
+    '',
+    '🟡 **Medium**',
+    '- **Linia:** 12, 20-22',
+    '- **Problem:** Literał w szablonie.',
+    '- **Reguła:** i18n#9',
+    '- **Expected Result:** Klucz tłumaczenia.',
+    '',
+    '⚪ **Low**',
+    '- **Linia:** 40',
+    '- **Problem:** Zła nazwa.',
+    '- **Reguła:** naming-convention#3',
+    '- **Expected Result:** Zmienić.',
+    '',
+    '<!-- checklist: src/a.ts',
+    '[x] i18n#9 literał — NARUSZENIE (L12, L20-22)',
+    '[x] general#2 literał w kodzie — NARUSZENIE (L21; druga reguła tej samej linii)',
+    '[x] models#4 typ — NARUSZENIE (L60)',
+    '[x] general#5 — NARUSZENIE (L12, L40)',
+    '[x] general#7-8 — NARUSZENIE (L12)',
+    '-->',
+  ].join('\n');
+  const { text, fixes } = bindViolations(part);
+  const lines = text.split('\n');
+  assert.strictEqual(lines[5], '- **Reguła:** i18n#9, general#2', 'the lines of one finding: its address joins the field');
+  assert.strictEqual(lines[11], '- **Reguła:** naming-convention#3', 'lines of two findings, or of none, are left to the check');
+  assert.deepStrictEqual(fixes, ['general#2: NARUSZENIE na liniach jednego znaleziska - adres dopisany do jego pola Reguła']);
+  assert.deepStrictEqual(bindViolations(text).fixes, [], 'nothing left to bind');
+  assert.deepStrictEqual(bindViolations('no block').fixes, []);
 });
 
 test('a finding a later target repeats on an identical file names the earlier report', (t) => {
@@ -1356,4 +1400,23 @@ test('a STATYCZNA item takes only NARUSZENIE citing the hit; a closed-by-static 
   assert.ok(filled.text.includes(`[x] general#3 — OK (${bundle.closedStaticEvidence})`), filled.text);
   assert.deepStrictEqual(check(f, 1, filled.text, { facts: closed }), []);
   assert.deepStrictEqual(check(f, 1, partA({ general13: '[x] general#1,#3 — OK (statyczna: czysto)' })), [], 'the range form, like brak wystąpień');
+});
+
+test('a refusal explains a rule once and a copied skeleton note is dropped', () => {
+  const { foldExplanations, normalizePart } = require('./check-part.cjs');
+  const rule = 'linie i pliki są dowodem jednej pozycji. Każda pozycja, której przedmiot występuje w pliku, ma własną linię.';
+  assert.deepStrictEqual(foldExplanations([
+    `a#1-3: jedno OK na 3 pozycji - ${rule} [szkic L3: "x"]`,
+    `b#2-3: jedno OK na 2 pozycji - ${rule} [szkic L5: "y"]`,
+    'c#1: krótki - powód',
+    'c#2: krótki - powód',
+  ]), [
+    `a#1-3: jedno OK na 3 pozycji - ${rule} [szkic L3: "x"]`,
+    'b#2-3: jedno OK na 2 pozycji - jak wyżej [szkic L5: "y"]',
+    'c#1: krótki - powód',
+    'c#2: krótki - powód',
+  ]);
+  const note = require('./review-bundle.cjs').skeletonRangeNote;
+  const part = ['<!-- checklist: src/a.ts', `[x] general#1-3 — OK (brak wystąpień)${note}`, '-->'].join('\n');
+  assert.strictEqual(normalizePart(part).text.split('\n')[1], '[x] general#1-3 — OK (brak wystąpień)');
 });

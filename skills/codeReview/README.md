@@ -140,6 +140,22 @@ A compaction re-attaches only the head of `SKILL.md`, so that file is ordered by
 The walk is `references/walk.md`, read only by a conversation that walks a file itself; Steps 1–2, which run once, stand after a `<!-- one-time:start -->` marker; the cross-file pass and the assembly are `references/cross-file.md` and `references/assembly.md`, read when the run reaches them.
 After a compaction the plugin's hook names where the run stands and what to read again (see [Mechanics](#mechanics)).
 
+Turns are what a run pays for: every message of a reviewer reads its whole context again, so a turn at 110k tokens costs more than the part it fixes.
+Two runs on 0.37 (2026-11-30: five stacked parts, 325 files, 127 agents, 112M tokens of cache read; 2026-12-02: four targets, 47 agents, 36M) were measured turn by turn, and since 0.38:
+- A refused part costs three more turns (the draft read, edited, moved), and 19% of the part Writes of the larger run were refused (63 of 327, in 64 of 128 agents).
+  The most frequent problem (49 times in the two runs) was a `NARUSZENIE` no finding named in its `**Reguła:**`: when exactly one finding of the part stands on the lines the verdict cites, the hook adds the address to that finding itself (`bindViolations`); lines of two findings, or of none, stay with the check.
+  The next (42 times) was one `OK` with lines written across a line of several items: the skeleton marks such a line `[zakres: tylko brak wystąpień albo BRAMKA, inaczej osobne linie]` (the hook drops a note copied into a part, the stack carry one left on a line narrowed to a single item).
+  A refusal explains a rule once: a later problem under the same rule ends in `jak wyżej`, and the draft's Edits are asked for in one message.
+- 354 of 1288 turns held nothing but searches, most of them a single Grep; the cross-file pass of the largest target (111 files) made 44 such turns between 100k and 330k tokens of context and alone read 10.3M.
+  The third message in a row that is one Grep or Glob - and every second one after it - gets a one-line note to send the remaining lookups together (`review-hooks.cjs countLookup`, a counter per agent beside the session's state; a Read in between starts it again).
+- 30 Bash calls were refused, among them calls the rules ask for: `symbol-uses.cjs` of the fixPr skill (the stack-tip check of `references/walk.md`; one item ended `NIEZWERYFIKOWANE` with the refusal as its reason) and a doh script's output cut by `| tail`.
+  Both run now; a `head` or `tail` passes only after a pipe and with no file of its own.
+  A refused `sed -n '<A>,<B>p'` names the Read that prints the same lines (`offset`, `limit`).
+- Three of four gap agents read the outside file and changed nothing, so four files stood in the coverage line as not walked over items only the running application answers: an item the outside file does not settle now gets the reason that is true (`działająca aplikacja:` or `narzędzie:`), which the coverage line counts apart.
+
+What the same measurement ruled out: no agent read the same range of a file twice (58 of 1479 Reads overlapped an earlier one, 0.7% of the characters read), and the files the coverage line calls `z samymi gotowymi NIEZWERYFIKOWANE` are ordinary walked files (55-61 items each) with two lines the hook writes - nothing a window could skip.
+A walker's first turn is about 37k tokens before it reads a file: roughly half is its system prompt (`agents/codereview-walker.md`, 68 kB), the rest the harness, the session's instruction files and its MCP servers (below).
+
 Every MCP server of a session costs tokens on every request — its tool names and its instructions — while the review calls no MCP tool but headroom's `headroom_retrieve`, for a tool output the headroom proxy compressed.
 A session that loads only that server is leaner:
 

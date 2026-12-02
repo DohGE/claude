@@ -556,3 +556,25 @@ test('draft: a part written whole lets the drafts waiting behind it land', (t) =
   assert.ok(!fs.existsSync(f.draft(2)));
   assert.strictEqual(hooks.onDraft({ tool_name: 'Write', tool_input: { file_path: f.part(1), content: partA() }, cwd: f.dir }), null, 'nothing left waiting');
 });
+
+test('search: the third message in a row that is one search is told to send its lookups together', (t) => {
+  const f = fixture(t);
+  const stateFile = hooks.statePath('s1', f.env);
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(stateFile, JSON.stringify({ contextPath: f.contextPath, shown: {}, agents: { w1: f.target.workDir } }));
+  const at = (agent, now) => hooks.countLookup({ session_id: 's1', agent_id: agent, tool_name: 'Grep', tool_input: { pattern: 'x' } }, f.env, now);
+  assert.strictEqual(at('w1', 10000), null, 'the first single search');
+  assert.strictEqual(at('w1', 20000), null, 'the second');
+  assert.strictEqual(at('w1', 30000), hooks.lookupNote, 'the third in a row');
+  assert.strictEqual(at('w1', 40000), null);
+  assert.strictEqual(at('w1', 50000), hooks.lookupNote, 'and every second one after it');
+  assert.strictEqual(at('w1', 50200), null, 'a second call of the same message');
+  assert.strictEqual(at('w1', 60000), null, 'a message of several searches starts the count again');
+  assert.strictEqual(at('w1', 70000), null);
+  hooks.resetLookups({ session_id: 's1', agent_id: 'w1' }, f.env);
+  assert.strictEqual(at('w1', 80000), null, 'a Read in between starts the count again');
+  assert.strictEqual(at('w1', 90000), null);
+  assert.strictEqual(at('w1', 100000), hooks.lookupNote);
+  assert.strictEqual(at('other', 110000), null, 'an agent of no target of the run');
+  assert.strictEqual(at(undefined, 120000), null, 'the conversation itself');
+});

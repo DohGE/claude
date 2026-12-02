@@ -445,6 +445,10 @@ function pointedLinesOf(binding) {
 // pointed lines are already there: a run of an instruction's items with nothing pointed at shares
 // one line, an item the bundle binds has its own, and a prepared verdict is left out - the part
 // check writes it in (check-part.cjs fillPart). `…` is where the verdict goes.
+// FIXED IDENTIFIER (stack-carry.cjs drops it from a line narrowed to one item): what a line of
+// several items may say. The rule stands in the list above the skeleton too, and 42 refused
+// items of two runs were still one OK with lines across such a line (2026-11-30, 2026-12-02).
+const skeletonRangeNote = ' [zakres: tylko brak wystąpień albo BRAMKA, inaczej osobne linie]';
 function renderSkeleton({ file, kind, instructions, bound }) {
   const out = [];
   const closed = new Set(bound.closed || []);
@@ -453,7 +457,7 @@ function renderSkeleton({ file, kind, instructions, bound }) {
     if (!instruction) continue;
     let run = [];
     const flush = () => {
-      if (run.length) out.push(`[x] ${step.id}#${rulebook.formatItemSpec(run).replace(/,/g, ',#')} — …`);
+      if (run.length) out.push(`[x] ${step.id}#${rulebook.formatItemSpec(run).replace(/,/g, ',#')} — …${run.length > 1 ? skeletonRangeNote : ''}`);
       run = [];
     };
     for (const n of step.numbers) {
@@ -1012,7 +1016,10 @@ function renderGapsBrief({ target }) {
   out.push('3. Give each listed item the verdict the outside file now settles, replacing its `[ ] … — NIEZWERYFIKOWANE: poza recenzją: …` line in the part with ONE Edit per part:');
   out.push('   - the outside file meets the item for this file: `[x] <address> — OK (<repository path of the outside file>)`, one line per item;');
   out.push('   - this file\'s changed lines break it: `[x] <address> <2-6 word label> — NARUSZENIE (<lines>)` and a finding in the part\'s format (references/walk.md Step 4) above its checklist block, its `**Reguła:**` naming the address;');
-  out.push('   - the outside file does not settle it: leave the line as it is.');
+  // A line left as it was stays a gap of the walk in the coverage line, and names a file that
+  // was read: 3 of 4 gap agents of one run read the file and changed nothing, and 4 files were
+  // reported as not walked over items only the running application answers (2026-12-02).
+  out.push('   - the outside file does not settle it: the line keeps `[ ]` and `NIEZWERYFIKOWANE`, and its reason now says what is still missing - `działająca aplikacja: <what only the running application shows>` or `narzędzie: <the tool not run>`. `poza recenzją: <a file you have read>` never stays.');
   out.push('   A line holding several addresses is split into one line per item. Change nothing else of a part: the hook checks every Edit, and a refused Edit names the line to fix.');
   out.push(`4. Reply with exactly one line, \`${gapsReplies.done}\`; if you cannot go on, \`${gapsReplies.stopped}: <reason>\`.`, '');
   out.push('The `target.*` keys the walk rules name, for this target:', '', '```json', JSON.stringify(target, null, 2), '```');
@@ -1204,7 +1211,7 @@ module.exports = {
   linePrefix, itemPrefix, closedEvidence, closedUntouchedEvidence, staticClean, closedStaticEvidence, staticRestNote, staticPrefix, staticLineCap, specCaps, renderSpecs, itemSeverity, narrowBinding, factsFileName, crossBundleName, notesFileName, factsVersion, crossInstructions,
   reportedStart, reportedEnd, unverifiedMinFiles, batchLimits, windowLimits, outputCost, walkOutput, crossOutput, crossInScope, windowReplies, windowBriefName, skillDir,
   crossBriefName, crossReplies, questionsOpen, questionIds, crossQuestions, walkRulesPath, bundleCaps,
-  bindFile, renderBinding, renderBundle, renderCrossBundle, renderCrossBrief, renderRulebookNotes, factsDocument, fitBundle, renderSkeleton,
+  bindFile, renderBinding, renderBundle, renderCrossBundle, renderCrossBrief, renderRulebookNotes, factsDocument, fitBundle, renderSkeleton, skeletonRangeNote,
   pageLimits, pagesOf, pagedRead, crossPagesOf, gapsBriefName, gapsReplies, renderGapsBrief, diffHeading, diffInline, diffInlines,
   folderListing, planBatches, planWindows, walkTokens, readsOf, readRangesOf, deletionAnchorsOf, textOfRanges, renderNext, renderWindowBrief, renderReported, withReported, rulesOf, partPathOf, lineCountOf, severityText,
   mechanicalLimits, mechanicalClass, limitsOfClass, renderMechanical,
