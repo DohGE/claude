@@ -605,7 +605,67 @@ function onSearch(input, env = process.env) {
   );
 }
 
-const handlers = { read: onRead, draft: onDraft, compact: onCompact, subagent: onSubagent, search: onSearch };
+// A reviewer that looks things up one call a message pays for its whole context each time: of the
+// 1288 turns of a five-target run 354 held nothing but searches, most of them one Grep, and the
+// cross-file pass of its largest target made 44 such turns between 100k and 330k tokens of context
+// (2026-11-30). The rules ask for one round of lookups (references/walk.md Step 3,
+// references/cross-file.md); this says so at the moment it is not done - on the third message in a
+// row that is a single search, and on every second one after it. Calls of one message reach the
+// hook within moments of each other; a Read in between (the next batch) starts the count again.
+const lookupGapMs = 1500;
+const lookupNote = 'codeReview: kolejna wiadomość z jednym wyszukiwaniem. Każda wiadomość czyta od nowa cały kontekst: zbierz pozostałe sprawdzenia (Grep, Glob, Read) i wyślij je razem, w JEDNEJ wiadomości.';
+
+function lookupsPath(input, env) {
+  const stateFile = statePath(input && input.session_id, env);
+  const agent = input && input.agent_id ? String(input.agent_id).replace(/[^\w-]/g, '_') : '';
+  return stateFile && agent ? `${stateFile.replace(/\.json$/i, '')}.lookups-${agent}.json` : null;
+}
+
+// Resolves to the note when this search opens a third (fifth, seventh…) single-search message.
+function countLookup(input, env = process.env, now = Date.now()) {
+  const file = lookupsPath(input, env);
+  if (!file) return null;
+  const state = readState(statePath(input.session_id, env));
+  if (!state || !state.agents[String(input.agent_id)]) return null;
+  try {
+    return withLock(file, () => {
+      const last = readJson(file) || { at: 0, burst: 0, solo: 0 };
+      const sameMessage = now - last.at < lookupGapMs;
+      const next = sameMessage
+        ? { at: now, burst: last.burst + 1, solo: 0 }
+        : { at: now, burst: 1, solo: last.burst === 1 ? last.solo + 1 : 0 };
+      writeAtomic(file, JSON.stringify(next));
+      return !sameMessage && next.solo >= 2 && next.solo % 2 === 0 ? lookupNote : null;
+    });
+  } catch {
+    return null;
+  }
+}
+
+function resetLookups(input, env = process.env) {
+  const file = lookupsPath(input, env);
+  if (file) fs.rmSync(file, { force: true });
+}
+
+// The search sent where it belongs, with the note on single-search messages beside it.
+function onSearchCounted(input, env = process.env) {
+  const out = onSearch(input, env);
+  if (out && out.hookSpecificOutput && out.hookSpecificOutput.permissionDecision === 'deny') return out;
+  const tool = input && input.tool_name;
+  const text = tool === 'Grep' || tool === 'Glob' ? countLookup(input, env) : null;
+  if (!text) return out;
+  if (!out) return note('PreToolUse', text);
+  return { hookSpecificOutput: { ...out.hookSpecificOutput, additionalContext: text } };
+}
+
+function onReadCounted(input, env = process.env) {
+  try {
+    resetLookups(input, env);
+  } catch {}
+  return onRead(input, env);
+}
+
+const handlers = { read: onReadCounted, draft: onDraft, compact: onCompact, subagent: onSubagent, search: onSearchCounted };
 
 function readStdin(deadlineMs) {
   return new Promise((resolve) => {
@@ -638,7 +698,7 @@ async function main() {
 
 module.exports = {
   parseArgs, stateDir, statePath, readState, dedupItems, skillLines, walkCard, position, onRead, onDraft, onCompact,
-  onSubagent, onSearch, reattachedChars, oneTimeMarker,
+  onSubagent, onSearch, onSearchCounted, countLookup, resetLookups, lookupNote, reattachedChars, oneTimeMarker,
 };
 
 if (require.main === module) main();

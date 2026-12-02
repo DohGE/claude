@@ -1428,8 +1428,26 @@ function findContextFor(partPath) {
   return best;
 }
 
+// A rule several items of one part broke is explained once: the later problems keep what is
+// theirs (the address, the evidence, the quoted draft lines) and point back for the rest. Three
+// rules made most of the refusals of two runs, many parts breaking one of them at several items,
+// each time with the same 300 characters of explanation (2026-11-30, 2026-12-02).
+const sameExplanation = 'jak wyżej';
+function foldExplanations(problems) {
+  const seen = new Set();
+  return problems.map((problem) => {
+    const m = String(problem).match(/^([\s\S]*?) - ([\s\S]*?)( \[szkic [\s\S]*\])?$/);
+    if (!m || m[2].length < 80) return problem;
+    if (!seen.has(m[2])) {
+      seen.add(m[2]);
+      return problem;
+    }
+    return `${m[1]} - ${sameExplanation}${m[3] || ''}`;
+  });
+}
+
 function formatProblems(header, problems, notes = []) {
-  const shown = problems.slice(0, maxListed);
+  const shown = foldExplanations(problems.slice(0, maxListed));
   return [
     header,
     ...shown.map((problem) => `- ${problem}`),
@@ -1445,7 +1463,7 @@ function draftNotes(contextPath, draft, onlyTiming) {
   return [
     onlyTiming
       ? `Treść części czeka bez zmian w szkicu ${draft} - w następnej odpowiedzi przenieś go poleceniem:`
-      : `Treść części czeka w szkicu ${draft}: przeczytaj go narzędziem Read (wystarczą linie do poprawy) i popraw narzędziem Edit tylko wskazane miejsca. Po każdym Edit hook sprawdza szkic jeszcze raz i przenosi go na miejsce części (wynik przychodzi w kontekście hooka); bez tego komunikatu przenieś go poleceniem:`,
+      : `Treść części czeka w szkicu ${draft}: przeczytaj go narzędziem Read (wystarczą linie do poprawy) i popraw narzędziem Edit tylko wskazane miejsca - wszystkie Edit tego szkicu w JEDNEJ wiadomości. Po każdym Edit hook sprawdza szkic jeszcze raz i przenosi go na miejsce części (wynik przychodzi w kontekście hooka); bez tego komunikatu przenieś go poleceniem:`,
     promoteCommand(contextPath, draft),
   ];
 }
@@ -1900,9 +1918,11 @@ function shellReviewRead(command, cwd, sessionId = null, env = process.env) {
   }
   if (hits.size === 0) return null;
   const shown = [...hits].slice(0, 5).join(', ') + (hits.size > 5 ? `, … (${hits.size} razem)` : '');
+  const asRead = sedAsRead(command, cwd);
   return [
     `Polecenie NIE zostało wykonane: wypisuje z powłoki plik recenzji: ${shown} (codeReview references/walk.md, Step 3).`,
     'Recenzowany plik, jego diff i paczkę czyta się narzędziem Read (offset i limit dla fragmentu): wynik powłoki wraca skompresowany i bez numerów linii, które cytuje część.',
+    ...(asRead.length ? [`Zamiast tego sed, w jednej wiadomości: ${asRead.join('; ')}.`] : []),
     `Szukanie (grep ze wzorcem) i liczenie (wc, grep -c) przechodzą. Jedyny odczyt z powłoki to linia dłuższa niż ${readLineLimit} znaków, którą Read ucina: sed -n '<N>p' <plik>.`,
     '',
   ].join('\n');
@@ -2010,6 +2030,30 @@ function shellOtherRevision(command, cwd, sessionId = null, env = process.env) {
 // that comes back compressed and without the line numbers a part cites, and one `git diff` named
 // the wrong base (2026-11-02). The tools do all of it: Grep over snapshotDir, Glob, Read.
 const walkerShellNames = new Set(['cd', 'echo', 'true', 'wc']);
+// The scripts of other skills the walk's rules send a reviewer to (references/walk.md Step 3: who
+// uses a symbol in the parts stacked above). Refused with the rest, the call cost 20 turns of two
+// runs, and one item was left NIEZWERYFIKOWANE with the refusal as its reason (2026-11-30).
+const walkerForeignScripts = [path.join(__dirname, '..', '..', 'fixPr', 'scripts', 'symbol-uses.cjs')];
+// What may stand after a pipe to shorten a script's output: it reads no file of its own.
+const walkerFilterNames = new Set(['head', 'tail']);
+const isStdinFilter = (words) => words.slice(1).every((word, i, rest) => /^-/.test(word) || (/^\+?\d+$/.test(word) && /^-[nc]$/.test(rest[i - 1] || '')));
+
+// The Read that prints what a refused `sed -n '<A>,<B>p' <file>` asked for, so the next call is right.
+function sedAsRead(command, cwd) {
+  const out = [];
+  for (const { words, cwd: dir } of shellSteps(command, cwd)) {
+    if (path.basename(words[0]).replace(/\.exe$/i, '') !== 'sed') continue;
+    const operands = words.slice(1).filter((word) => !word.startsWith('-'));
+    const file = operands.length === 2 ? resolveWord(operands[1], dir) : null;
+    if (!file) continue;
+    for (const range of operands[0].split(';')) {
+      const m = range.trim().match(/^(\d+)(?:,(\d+))?p$/);
+      if (m) out.push(`Read ${file.replace(/\\/g, '/')} (offset ${m[1]}, limit ${Math.max(1, Number(m[2] || m[1]) - Number(m[1]) + 1)})`);
+    }
+  }
+  return out;
+}
+
 function shellWalkerOnly(command, cwd, input = {}, env = process.env) {
   const agent = input && input.agent_id ? String(input.agent_id) : '';
   if (!agent) return null;
@@ -2025,13 +2069,16 @@ function shellWalkerOnly(command, cwd, input = {}, env = process.env) {
   const target = targets.find((t) => samePath(t.workDir, workDir));
   if (!project || !target) return null;
   const scripts = path.join(__dirname);
-  const allowed = shellSteps(command, cwd).every(({ words, cwd: dir }) => {
+  const steps = shellSteps(command, cwd);
+  const allowed = steps.every(({ words, cwd: dir }, k) => {
     const name = path.basename(words[0]).replace(/\.exe$/i, '');
     if (walkerShellNames.has(name)) return true;
+    if (walkerFilterNames.has(name)) return k > 0 && isStdinFilter(words);
     if (name === 'node') {
       const script = words.slice(1).find((word) => !word.startsWith('-'));
       const file = script ? resolveWord(script, dir) : null;
-      return !!file && isUnder(file, scripts) && !words.some((word) => /^(?:-e|-p|--eval|--print)$/.test(word));
+      return !!file && (isUnder(file, scripts) || walkerForeignScripts.some((known) => samePath(known, file)))
+        && !words.some((word) => /^(?:-e|-p|--eval|--print)$/.test(word));
     }
     if (name === 'sed') {
       const operands = words.slice(1).filter((word) => !word.startsWith('-'));
@@ -2041,8 +2088,10 @@ function shellWalkerOnly(command, cwd, input = {}, env = process.env) {
     return false;
   });
   if (allowed) return null;
+  const reads = sedAsRead(command, cwd);
   return [
     `Polecenie NIE zostało wykonane: agent recenzji gałęzi ${target.branch || ''} używa Bash tylko do skryptów doh (node "${scripts.replace(/\\/g, '/')}/<skrypt>.cjs") i do sed -n '<N>p' <plik> na linii dłuższej niż ${readLineLimit} znaków, którą Read ucina (codeReview references/walk.md, Step 3).`,
+    ...(reads.length ? [`Zamiast tego sed, w jednej wiadomości: ${reads.join('; ')}.`] : []),
     `Szukaj narzędziem Grep (path: ${String(target.snapshotDir).replace(/\\/g, '/')} - recenzowana rewizja${target.revision ? ` ${target.revision.slice(0, 9)}` : ''}), listuj Glob, czytaj Read (offset i limit). Diff pliku jest w jego diffPath, policzony względem bazy celu${target.baseBranch ? ` ${target.baseBranch}` : ''}.`,
     'Wynik powłoki wraca skompresowany i bez numerów linii, które cytuje część.',
     '',
@@ -2093,6 +2142,8 @@ function normalizePart(text) {
     if (/^\s*<!--\s*(?:checklist|questions|unverified):/.test(line)) inBlock = true;
     else if (inBlock && /^\s*-->/.test(line)) inBlock = false;
     if (!inBlock) return line;
+    // The skeleton's note on a line of several items, copied along with the line.
+    if (line.includes(bundle.skeletonRangeNote.trim())) line = line.split(bundle.skeletonRangeNote.trim()).join('').replace(/\s+$/, '');
     const m = line.match(/^(\s*)\[( |x|X)\](\s+)(\S+)(.*)$/);
     if (!m) return line;
     const verdict = m[5].match(reVerdict);
@@ -2269,6 +2320,58 @@ function foldDeferrals(text) {
   return { text: lines.join('\n'), fixes };
 }
 
+// The lines a list names, ranges opened: `L12, L20-22` and a `**Linia:**` value `12, 20-22` alike.
+function linesNamed(value) {
+  const out = new Set();
+  for (const m of String(value || '').matchAll(/L?(\d+)(?:\s*[-–]\s*L?(\d+))?/g)) {
+    const from = Number(m[1]);
+    const to = m[2] ? Number(m[2]) : from;
+    for (let n = from; n <= to && n - from < 5000; n++) out.add(n);
+  }
+  return out;
+}
+
+// A `NARUSZENIE` no finding of the part names in its `**Reguła:**`, on lines exactly ONE finding
+// of the part stands on: the same defect under a second item, its address left out of the field.
+// The address joins it - what the refusal asks for. It was the most frequent problem of two runs, 49 times
+// ("NARUSZENIE bez znaleziska"), each one costing three turns: the draft read, edited and moved
+// (2026-11-30, 2026-12-02). Lines no finding stands on, or two do, stay with the check.
+function bindViolations(text) {
+  const lines = String(text).split('\n');
+  const findings = [];
+  let current = null;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (render.reSeverity.test(t)) {
+      current = { linia: null, regula: null };
+      findings.push(current);
+    } else if (current && /^- \*\*Linia:\*\*/.test(t)) current.linia = linesNamed(t.replace(/^- \*\*Linia:\*\*\s*/, ''));
+    else if (current && /^- \*\*Reguła:\*\*/.test(t)) current.regula = i;
+    else if (t.startsWith('<!--') || /^##\s/.test(t)) current = null;
+  }
+  const usable = findings.filter((finding) => finding.regula !== null && finding.linia && finding.linia.size > 0);
+  const fixes = [];
+  if (usable.length === 0) return { text, fixes };
+  const cites = (finding, address) => new RegExp(`(^|[^\\w-])${address.replace(/[-#]/g, '\\$&')}(?![\\d])`, 'i').test(lines[finding.regula]);
+  let inBlock = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (render.reChecklistOpen.test(lines[i].trim())) { inBlock = true; continue; }
+    if (inBlock && lines[i].includes('-->')) inBlock = false;
+    if (!inBlock) continue;
+    const m = lines[i].match(/^\s*\[(?:x|X)\]\s+([a-z0-9][a-z0-9-]*#\d+)(?![\d,#-])[^\n]*?[—–-]\s*NARUSZENIE\s*(\(.*)$/i);
+    if (!m) continue;
+    const address = m[1];
+    if (findings.some((finding) => finding.regula !== null && cites(finding, address))) continue;
+    const named = linesNamed(leadingList(m[2].trim()));
+    if (named.size === 0) continue;
+    const on = usable.filter((finding) => [...named].some((n) => finding.linia.has(n)));
+    if (on.length !== 1) continue;
+    lines[on[0].regula] = `${lines[on[0].regula].replace(/\s+$/, '')}, ${address}`;
+    fixes.push(`${address}: NARUSZENIE na liniach jednego znaleziska - adres dopisany do jego pola Reguła`);
+  }
+  return { text: lines.join('\n'), fixes };
+}
+
 // FIXED IDENTIFIERS: the sources a finding no checklist item covers names in its `**Reguła:**`
 // (`<source> → <rule in a few words>`) - the universal points 3-5 and the project's CLAUDE.md. The
 // page groups findings by it: one run's cross-file passes wrote `Regresja`, `Punkt 4`,
@@ -2377,9 +2480,10 @@ function hookResult(input) {
     ({ text, fixes } = normalizePart(String(args.content === undefined || args.content === null ? '' : args.content)));
     const filled = fillPart(found.context, found.target, file, text, readFacts(found.target));
     const folded = foldDeferrals(filled.text);
-    const sourced = normalizeRuleSources(folded.text);
+    const bound = bindViolations(folded.text);
+    const sourced = normalizeRuleSources(bound.text);
     text = sourced.text;
-    fixes = [...fixes, ...filled.fixes, ...folded.fixes, ...sourced.fixes];
+    fixes = [...fixes, ...filled.fixes, ...folded.fixes, ...bound.fixes, ...sourced.fixes];
   } else {
     // An Edit is checked as the file it would leave behind.
     const current = fs.readFileSync(file, 'utf8');
@@ -2968,7 +3072,7 @@ function foldWarnings(warnings) {
 }
 
 module.exports = {
-  foldWarnings, foldDeferrals, markRepeats, normalizeRuleSources, ruleSources, renderArgsOf, withDraftLines, findingBlocks, foldFindings, assembleAll, runSummary, summaryStart, summaryEnd, assemblyOutputName,
+  foldWarnings, foldExplanations, foldDeferrals, bindViolations, sedAsRead, markRepeats, normalizeRuleSources, ruleSources, renderArgsOf, withDraftLines, findingBlocks, foldFindings, assembleAll, runSummary, summaryStart, summaryEnd, assemblyOutputName,
   checkPart, checkAssembly, findContextFor, hookResult, normalizePart, fillPart, checkQuestions, windowOf, scanPart, planItems, compact,
   rewriteCoverage, rewriteSeverities, coverageLine, draftPathOf, shellReviewRead, shellOtherRevision, shellWalkerOnly, beyondHint, pathFinder, gapsOf, gapsReplies, shellWrites, expandWord,
   promoteDraft, promoteLater, reportedState, readFacts, sameBatch, formatProblems, rePartName, noSpecConflicts,

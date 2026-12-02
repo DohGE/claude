@@ -461,7 +461,8 @@ For each file:
      item numbers, no others: an item the plan left out gets no line, not even a `NIE DOTYCZY` one.
      The bundle's `## Zapis części` ends with the block's skeleton, written by the script: the plan's
      addresses in plan order, an item the bundle points at on a line of its own with its lines already
-     in place, a run of items it points at nothing in on one line, and `…` where each verdict goes.
+     in place, a run of items it points at nothing in on one line (marked `[zakres: …]`, a note you
+     leave out of the part), and `…` where each verdict goes.
      Start from it: replace every `…` with the verdict you reached, and split a run's line whenever one
      of its items is not `OK (brak wystąpień)` or `BRAMKA` — the skeleton is the shape, never a verdict.
      The check writes in what the script knows and you left out: a prepared verdict's line, and the

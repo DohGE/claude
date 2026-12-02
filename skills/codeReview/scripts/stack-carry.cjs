@@ -203,7 +203,8 @@ function carryBundle(text, carried, from) {
       if (!entry) return line;
       const numbers = render.expandItemSpec(entry[3].replace(/#/g, '')).filter((n) => !addresses.has(`${entry[2]}#${n}`));
       if (numbers.length === 0) return '';
-      return `${entry[1]}${entry[2]}#${rulebook.formatItemSpec(numbers).replace(/,/g, ',#')}${entry[4]}`;
+      const rest = numbers.length === 1 ? entry[4].replace(/ \[zakres: [^\]]*\]$/, '') : entry[4];
+      return `${entry[1]}${entry[2]}#${rulebook.formatItemSpec(numbers).replace(/,/g, ',#')}${rest}`;
     }
     return line;
   });
