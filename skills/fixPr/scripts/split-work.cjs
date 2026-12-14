@@ -20,7 +20,7 @@ const path = require('node:path');
 
 const template = path.join(__dirname, '..', 'references', 'fix-worker-agent.md');
 // The placeholders of fix-worker-agent.md: GROUP* come from here, the rest from the fix agent's values.
-const workerNames = ['ROOT', 'BRANCH', 'PR_NUMBER', 'PROJECT', 'SKILL_DIR', 'RULEBOOK', 'LANGUAGE', 'LOCAL', 'GROUP', 'GROUP_FILE', 'GROUP_RESULT', 'GROUP_FILES'];
+const workerNames = ['ROOT', 'BRANCH', 'PR_NUMBER', 'PROJECT', 'SKILL_DIR', 'RULEBOOK', 'LANGUAGE', 'LOCAL', 'GROUP', 'GROUP_FILE', 'GROUP_RESULT', 'GROUP_FILES', 'SAFE_ONLY'];
 
 function parseArgs(argv) {
   const args = { comments: '', outDir: '', groups: 3, minItems: 12, vars: '' };

@@ -90,6 +90,7 @@ function parseArgs(argv) {
 const pick = (...values) => values.find((v) => typeof v === 'string' && v !== '') || '';
 
 // Every agent of the task as { model, effort, directive }: the steps' agents and the helpers.
+const WALKER_ROLES = new Set(['reviewWalker', 'finalWalker']);
 function resolveAgents(agents = {}) {
   const steps = agents.steps || {};
   const roles = agents.roles || {};
@@ -102,7 +103,13 @@ function resolveAgents(agents = {}) {
   for (const [role, step] of Object.entries(ROLE_STEP)) {
     const r = roles[role] || {};
     const s = steps[step] || {};
-    out.roles[role] = one(pick(r.model, s.model, agents.model), pick(r.effort, s.effort, agents.effort));
+    // A window walker never INHERITS `low`: at low 58% of a month's Sonnet walkers had a part
+    // refused, at medium 31%, for the same tokens a walker (673k against 668k cache read,
+    // 2026-11-12..12-11) - the refusals cost what the effort saved. A walker role set to low by
+    // the user stays low.
+    const inherited = pick(s.effort, agents.effort);
+    const effort = pick(r.effort, WALKER_ROLES.has(role) && inherited === 'low' ? 'medium' : inherited);
+    out.roles[role] = one(pick(r.model, s.model, agents.model), effort);
   }
   return out;
 }
@@ -125,6 +132,37 @@ function splitParts(text) {
   return (numbered.length >= 2 ? numbered : lines).map((l) => l.replace(/^\d+[.)]\s+/, ''));
 }
 
+// What a part's line says of its own pull request: the branch it is published on and its commit
+// message, word for word. The user wrote both for every part of two runs ("branch DPXN-11921 z
+// feat(DPXN-11921): Add VM table view …", "… z commit message feat(…): Restart DPX oraz na branchu
+// DPXN-12098-part-1"), the parts went out as `<branch>-part-<n>` and "<message> (part n/N)", and
+// the user had them renamed by hand (2026-12-02, 2026-12-11). A branch is the word after
+// "branch"/"branchu"/"gałęzi" that looks like one (a digit, `-`, `_` or `/` in it); a message is a
+// conventional-commit subject, up to the branch phrase or a " - " that starts a description.
+const reNamedBranch = /(?:branchu|branch|gałęzi|gałąź)\s*:?\s+`?([A-Za-z0-9][\w./-]*)`?/i;
+const reNamedMessage = /(?:^|[\s`"'(])((?:feat|fix|chore|refactor|docs|test|perf|build|ci|style|revert)(?:\([^)\s]+\))?!?:\s+\S[^\u0000]*)/i;
+function partNames(lines) {
+  return lines.map((line) => {
+    const named = String(line).match(reNamedBranch);
+    const branch = named && /[\d_/-]/.test(named[1]) ? named[1] : '';
+    const rest = branch ? `${line.slice(0, named.index)}\u0000${line.slice(named.index + named[0].length)}` : String(line);
+    const found = rest.match(reNamedMessage);
+    const message = found
+      ? found[1].split(/\s+[-–—]\s+/)[0].replace(/[`"']\s*$/, '').replace(/[\s,;]*(?:\s(?:oraz|i|and))?(?:\s(?:na|on|w|in))?[\s,;]*$/i, '').trim()
+      : '';
+    return { ...(branch ? { branch } : {}), ...(message ? { message } : {}) };
+  });
+}
+
+// The line a rendered brief leaves in its step's log: an agent is about to start, which one, on
+// what. The user asked for it in the application's log (2026-12-09); the agents' own lines say
+// what they do after that.
+const STEP_NAMES = { 2: 'Feature Refinement', 3: 'Mockups', 4: 'Implementation', 5: 'Validation & E2E', 6: 'Code Review', 7: 'Mockoon Mocks', 8: 'Story Description', 9: 'Final Code Review' };
+function startEntry(stepId, phase, spec, { model = '', effort = '' } = {}) {
+  const what = [STEP_NAMES[stepId] || `step ${stepId}`, [phase, spec].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
+  return `Agent starting: ${what} (${[model, effort && `effort ${effort}`].filter(Boolean).join(', ')})`;
+}
+
 const defaultGit = (root, args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true }).status === 0;
 
 // A split task: its parts, how many part branches exist so far, and the commands its steps run
@@ -140,8 +178,12 @@ function splitOf(task, run, git = defaultGit) {
   const session = run ? path.join(run.sessionDir, 'tasks', task.id) : '';
   const stack = `--root="${root}" --base="${task.base || ''}" --branch="${branch}" --parts=${lines.length}`;
   const script = (name) => `node "${path.join(SKILL_DIR, 'scripts', name).replace(/\\/g, '/')}"`;
+  const names = partNames(lines);
   return {
     branch, parts: lines.length, lines, built,
+    // The branch and commit message a part's line names for its pull request (finish-split-pr.cjs
+    // publishes the part under them); the working branches stay `<branch>-part-<n>`.
+    ...(names.some((n) => n.branch || n.message) ? { names } : {}),
     commands: {
       // Right BEFORE a review agent of step 6 or 9 is spawned: the whole feature as one staged change.
       stageAll: `${script('split-fixups.cjs')} ${stack} --stage-all`,
@@ -222,6 +264,20 @@ function render(task, stepId, { run, port, language, phase = '', spec = '', rend
     skipped: skippedOf(task), split: splitOf(task, run, git) };
 }
 
+function postJson(port, urlPath, body) {
+  return new Promise((resolve) => {
+    const data = JSON.stringify(body);
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method: 'POST', timeout: 3000,
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode === 200));
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+    req.end(data);
+  });
+}
+
 function getJson(port, urlPath) {
   return new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port, path: urlPath }, (res) => {
@@ -252,6 +308,11 @@ if (require.main === module) {
       result = args.render
         ? render(task, args.step, { run, port: args.port, language: args.language, phase: args.phase, spec: args.spec })
         : info(task, args.step, { run });
+      // A brief that rendered is an agent about to start: the step's log says so. A log line that
+      // did not arrive costs nothing else.
+      if (args.render && !(result.errors || []).length) {
+        await postJson(args.port, '/api/state', { taskId: args.task, step: args.step, logEntry: startEntry(args.step, args.phase, args.spec, result) });
+      }
     } catch (err) {
       result = { errors: [String((err && err.message) || err)] };
     }
@@ -260,4 +321,4 @@ if (require.main === module) {
   })();
 }
 
-module.exports = { parseArgs, resolveAgents, walkerFlags, afterFailure, splitParts, splitOf, info, render, DIRECTIVES, PHASES };
+module.exports = { parseArgs, resolveAgents, walkerFlags, afterFailure, splitParts, partNames, startEntry, splitOf, info, render, DIRECTIVES, PHASES };

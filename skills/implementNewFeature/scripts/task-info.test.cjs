@@ -23,6 +23,12 @@ test('every agent falls back step, then task: a role to its step first', () => {
   assert.deepStrictEqual(r.roles.validationAuthor, { model: 'sonnet', effort: 'medium', directive: DIRECTIVES.medium }, 'the spec authors of step 5');
   assert.deepStrictEqual(Object.keys(r.roles), ['reviewWalker', 'reviewFixer', 'validationAuthor', 'finalWalker', 'finalFixer']);
   assert.match(DIRECTIVES.max, /ultrathink/);
+  // A walker role with no effort of its own never inherits low from its step.
+  const inheriting = resolveAgents({ model: 'opus', effort: 'medium', steps: { 6: { model: 'sonnet', effort: 'low' }, 9: { model: '', effort: 'high' } } });
+  assert.strictEqual(inheriting.roles.reviewWalker.effort, 'medium');
+  assert.strictEqual(inheriting.roles.reviewFixer.effort, 'low');
+  assert.strictEqual(inheriting.roles.finalWalker.effort, 'high');
+  assert.strictEqual(resolveAgents({ steps: { 6: { effort: 'low' } }, roles: { reviewWalker: { effort: 'low' } } }).roles.reviewWalker.effort, 'low', 'the low a user set stays');
   assert.strictEqual(walkerFlags(r.roles.reviewWalker), '--walker-model=sonnet --walker-effort=medium');
   assert.strictEqual(walkerFlags({ model: '', effort: '' }), '');
   assert.deepStrictEqual(resolveAgents({}).steps['5'], { model: '', effort: '', directive: '' }, 'inherit everywhere');
@@ -163,4 +169,31 @@ test('every brief the pipeline renders gets every placeholder it holds, and none
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a part line that names its own branch or commit message gives them, word for word', () => {
+  const { partNames, splitOf: split } = require('./task-info.cjs');
+  assert.deepStrictEqual(partNames([
+    'branch DPXN-11921 z feat(DPXN-11921): Add VM table view for Nutanix RRP job instance - obejmuje tabelkę vm view dla nutanixa',
+    'restart DPX z commit message feat(DPXN-12098): Restart DPX oraz na branchu DPXN-12098-part-1',
+    'feat(DPXN-12096): Certificates',
+    'Filters and column settings of the nodes list, each on its own branch',
+    'log level toggle, commit fix(ui)!: Toggle, on branch `feature/log-level`',
+  ]), [
+    { branch: 'DPXN-11921', message: 'feat(DPXN-11921): Add VM table view for Nutanix RRP job instance' },
+    { branch: 'DPXN-12098-part-1', message: 'feat(DPXN-12098): Restart DPX' },
+    { message: 'feat(DPXN-12096): Certificates' },
+    {},
+    { branch: 'feature/log-level', message: 'fix(ui)!: Toggle' },
+  ]);
+  const task = { id: 't1', root: '/w/t1', base: 'master', step1: { branch: 'DPXN-1', taskSplit: '1. API on branch DPXN-2\n2. UI' } };
+  assert.deepStrictEqual(split(task, null, () => false).names, [{ branch: 'DPXN-2' }, {}]);
+  assert.strictEqual(split({ ...task, step1: { branch: 'DPXN-1', taskSplit: 'API\nUI' } }, null, () => false).names, undefined, 'no names, no key');
+});
+
+test('a rendered brief is a line of the step\'s log: which agent starts, on what model and effort', () => {
+  const { startEntry } = require('./task-info.cjs');
+  assert.strictEqual(startEntry(4, '', '', { model: 'opus', effort: 'high' }), 'Agent starting: Implementation (opus, effort high)');
+  assert.strictEqual(startEntry(5, 'author', 'login.spec.cjs', { model: 'sonnet', effort: 'medium' }), 'Agent starting: Validation & E2E - author login.spec.cjs (sonnet, effort medium)');
+  assert.strictEqual(startEntry(9, 'regression-fix', '', { model: 'inherit', effort: '' }), 'Agent starting: Final Code Review - regression-fix (inherit)');
 });

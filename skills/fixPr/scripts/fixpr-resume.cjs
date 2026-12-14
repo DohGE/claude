@@ -156,6 +156,8 @@ function plan(runPath, options = {}, deps = {}) {
   const byBranch = new Map(targets.map((t) => [t.branch, t]));
   const pushOf = (t) => options.push || (t.launch && t.launch.push) || 'yes';
   const languageOf = (t) => options.language || (t.launch && t.launch.language) || 'English';
+  // A run started with --safe-only goes on with it: the launch kept it on the target.
+  const safeOnlyOf = (t) => (t.launch && t.launch.safeOnly === 'yes' ? [['safe-only', 'yes']] : []);
 
   // Landed, as far as the parts above it go: its outcome kept, and its commit on origin (or a run
   // that pushes nothing). A part that did not land, or was never launched, leaves origin/<branch>
@@ -254,7 +256,7 @@ function plan(runPath, options = {}, deps = {}) {
       const refused = t.launch && (t.launch.errors || []).length ? ` (the last launch was refused: ${t.launch.errors[0]})` : '';
       return {
         action: 'spawn', reason: `no result file: its fix agent never ended${refused}`,
-        command: command('fixpr-launch.cjs', [run, branchFlag, ['push', push], ['language', languageOf(t)], ['resume', 'yes']]),
+        command: command('fixpr-launch.cjs', [run, branchFlag, ['push', push], ['language', languageOf(t)], ['resume', 'yes'], ...safeOnlyOf(t)]),
         ...(notes.length ? { note: `An earlier agent of this run was stopped; ${notes.join(', and ')}. Check that work against the comments and build on it: one commit for the run, never --amend.` } : {}),
       };
     }
@@ -263,7 +265,7 @@ function plan(runPath, options = {}, deps = {}) {
       if (hasWorktree && facts.dirty(t.worktree)) {
         return {
           action: 'spawn', reason: 'its agent ended in error with uncommitted work in the worktree',
-          command: command('fixpr-launch.cjs', [run, branchFlag, ['push', push], ['language', languageOf(t)], ['resume', 'yes']]),
+          command: command('fixpr-launch.cjs', [run, branchFlag, ['push', push], ['language', languageOf(t)], ['resume', 'yes'], ...safeOnlyOf(t)]),
           note: `The previous agent ended in error: ${String(result.report || '').slice(0, 300)}. Its uncommitted changes are in the worktree: go on from them.`,
         };
       }

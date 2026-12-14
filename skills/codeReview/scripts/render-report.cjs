@@ -185,6 +185,19 @@ function parseRuleField(value) {
       tags.push({ file: address[1], rule: '', address: { id: address[1], n: Number(address[2]) } });
       continue;
     }
+    // Addresses joined with a comma or a word ("unit-tests#12, code-quality#1") are that many
+    // addresses. Read as one rule text the field named none: 112 of the 125 "NARUSZENIE bez
+    // znaleziska" problems of one month quoted a field that held the address this way, and the
+    // part check's own fixers joined theirs with a comma (2026-11-12..12-11). Only a segment that
+    // is nothing but addresses: rule text keeps its commas.
+    const listed = segment.split(/\s*,\s*|\s+(?:i|oraz|and)\s+/).map((piece) => piece.trim()).filter(Boolean);
+    if (listed.length > 1 && listed.every((piece) => reRuleAddress.test(piece))) {
+      for (const piece of listed) {
+        const [, id, n] = piece.match(reRuleAddress);
+        tags.push({ file: id, rule: '', address: { id, n: Number(n) } });
+      }
+      continue;
+    }
     const arrow = segment.match(/\s*(?:→|->)\s*/);
     if (!arrow) {
       // A `;` inside the rule text itself: fold the fragment back into the

@@ -132,14 +132,17 @@ test('lines are the evidence of one item, and never of the whole file', (t) => {
   // Items collapse into one line only when their subject is absent from the file.
   has(check(f, 1, partA({ general13: '[x] general#1,#3 — OK (L2, L7-8)' })), 'general#1,#3: jedno OK na 2 pozycji');
   has(check(f, 1, partA({ general13: '[x] general#1,#3 — OK (brak wystąpień poza L2)' })), 'jedno OK na 2 pozycji');
-  // Half of a 20-line file or more is the file, not the place the verdict was read from.
-  has(check(f, 1, general1('L1-20')), 'obejmuje 20 z 20 linii pliku');
-  has(check(f, 1, general1('2-11')), 'obejmuje 10 z 20 linii pliku');
-  assert.deepStrictEqual(check(f, 1, general1('L2-9')), []);
-  assert.deepStrictEqual(check(f, 1, general1('brak wystąpień w L1-20')), [], 'an absence names where it was looked for');
-  // On a file shorter than 20 lines the whole file may be the answer.
+  // On a file shorter than 50 lines half of it, or all of it, may be the answer.
+  assert.deepStrictEqual(check(f, 1, general1('L1-20')), []);
+  assert.deepStrictEqual(check(f, 1, general1('2-11')), []);
   const partB1 = (evidence) => partB.replace('OK (L1, L4)', `OK (${evidence})`);
   assert.deepStrictEqual(check(f, 2, partB1('L1-5')), []);
+  // Half of a 60-line file or more is the file, not the place the verdict was read from.
+  fs.writeFileSync(path.join(f.branchDir, 'raport.work', '1-a.ts'), 'x\n'.repeat(60));
+  has(check(f, 1, general1('L1-60')), 'obejmuje 60 z 60 linii pliku');
+  has(check(f, 1, general1('2-31')), 'obejmuje 30 z 60 linii pliku');
+  assert.deepStrictEqual(check(f, 1, general1('L2-9')), []);
+  assert.deepStrictEqual(check(f, 1, general1('brak wystąpień w L1-60')), [], 'an absence names where it was looked for');
 });
 
 test('an OK met in another file names that file, which has to exist', (t) => {
@@ -170,8 +173,37 @@ test('an OK reads its lines from the opening list: a note after ";" cites other 
   // The opening list is still checked, and a note alone still holds lines.
   has(check(f, 1, general1('L25; uwaga')), 'dowód OK wskazuje linie 25, a plik ma 20 linii');
   has(check(f, 1, general1('L25; uwaga')), 'linie innego pliku (spec) stoją po jego ścieżce');
-  has(check(f, 1, general1('L1-20; cały plik')), 'obejmuje 20 z 20 linii pliku');
-  has(check(f, 1, general1('sprawdzone; L1-20')), 'obejmuje 20 z 20 linii pliku');
+  fs.writeFileSync(path.join(f.branchDir, 'raport.work', '1-a.ts'), 'x\n'.repeat(60));
+  has(check(f, 1, general1('L1-60; cały plik')), 'obejmuje 60 z 60 linii pliku');
+  has(check(f, 1, general1('sprawdzone; L1-60')), 'obejmuje 60 z 60 linii pliku');
+});
+
+test('a range of items under one narrow OK is written out as a line per item; wide evidence and an absence stay', () => {
+  const block = (line) => ['<!-- checklist: src/a.ts', line, '-->'].join('\n');
+  const split = cp.splitSharedOk(block('[x] models#5-6 — OK (L8, L10)'));
+  assert.deepStrictEqual(split.text.split('\n').slice(1, 3), ['[x] models#5 — OK (L8, L10)', '[x] models#6 — OK (L8, L10)']);
+  assert.strictEqual(split.fixes.length, 1);
+  assert.match(split.fixes[0], /jedno OK na 2 pozycji rozpisane/);
+  // Three items on five lines: narrow (two lines an item).
+  assert.strictEqual(cp.splitSharedOk(block('[x] state#3-5 — OK (L5-9)')).fixes.length, 1);
+  for (const kept of ['[x] models#5-6 — OK (L8-40)', '[x] models#5-6 — OK (brak wystąpień)', '[x] models#5-6 — OK (L8; jak general#1)',
+    '[x] models#5 — OK (L8)', '[x] models#5-6 — NARUSZENIE (8)']) {
+    assert.deepStrictEqual(cp.splitSharedOk(block(kept)), { text: block(kept), fixes: [] }, kept);
+  }
+  // Outside the block nothing is a checklist line.
+  assert.deepStrictEqual(cp.splitSharedOk('[x] models#5-6 — OK (L8)').fixes, []);
+});
+
+test('a line for an item outside the plan of the file is dropped, a NARUSZENIE on one stays for the check', (t) => {
+  const f = fixture(t);
+  const block = (...lines) => ['<!-- checklist: src/b.ts', ...lines, '-->'].join('\n');
+  const part = path.join(f.branchDir, f.part(2));
+  // File 2 is a service: its plan is general#1-3.
+  const dropped = cp.dropUnplanned(f.context, f.target, part, block('[x] general#1-3 — OK (brak wystąpień)', '[x] component#1 — OK (L2)', '[x] general#3,#7 — OK (L4)'));
+  assert.deepStrictEqual(dropped.text, block('[x] general#1-3 — OK (brak wystąpień)', '[x] general#3 — OK (L4)'));
+  assert.strictEqual(dropped.fixes.length, 2);
+  const kept = block('[x] component#1 — NARUSZENIE (2)');
+  assert.deepStrictEqual(cp.dropUnplanned(f.context, f.target, part, kept), { text: kept, fixes: [] });
 });
 
 test('ticks and findings are one record', (t) => {
@@ -1052,8 +1084,10 @@ test('an OK may name an item its item hands part of its subject to, as a remark 
   const deferred = check(f, 1, general1('L2; jak component#1'), { facts });
   has(deferred, 'OK odsyła do component#1');
   has(deferred, 'Ta pozycja przekazuje część przedmiotu tylko do: component#2.');
-  // Without the rule, the same remark is a deferral.
-  has(check(f, 1, general1('L2, L7; dane testowe: component#2')), 'OK odsyła do component#2');
+  // Without the rule, an address after the lines is a remark too, as long as the part does not
+  // report that item broken; alone, or in the opening list, it is still a deferral.
+  assert.deepStrictEqual(check(f, 1, general1('L2, L7; dane testowe: component#2')), []);
+  has(check(f, 1, general1('component#2; L2')), 'OK odsyła do component#2');
 });
 
 test('one file meeting a per-file instruction is the evidence of a range of its items', (t) => {
@@ -1303,7 +1337,7 @@ test('an OK that points at another instruction\'s finding of the part becomes a 
   ].join('\n');
   const { text, fixes } = foldDeferrals(part);
   const lines = text.split('\n');
-  assert.strictEqual(lines[5], '- **Reguła:** code-quality#1, architecture#9', 'the address joins the finding it points at');
+  assert.strictEqual(lines[5], '- **Reguła:** code-quality#1; architecture#9', 'the address joins the finding it points at');
   assert.strictEqual(lines[9], '[x] architecture#9 ta sama wada co code-quality#1 — NARUSZENIE (4-9)');
   assert.strictEqual(lines[10], '[x] code-quality#3 — OK (L4; patrz code-quality#1)', 'another item of the same instruction is another requirement: left to the check');
   assert.strictEqual(lines[11], '[x] general#2 — OK (L5; to samo co accessibility#29)', 'no finding of the part names it: left to the check');
@@ -1338,7 +1372,7 @@ test('a NARUSZENIE on the lines of one finding joins that finding\'s Reguła', (
   ].join('\n');
   const { text, fixes } = bindViolations(part);
   const lines = text.split('\n');
-  assert.strictEqual(lines[5], '- **Reguła:** i18n#9, general#2', 'the lines of one finding: its address joins the field');
+  assert.strictEqual(lines[5], '- **Reguła:** i18n#9; general#2', 'the lines of one finding: its address joins the field');
   assert.strictEqual(lines[11], '- **Reguła:** naming-convention#3', 'lines of two findings, or of none, are left to the check');
   assert.deepStrictEqual(fixes, ['general#2: NARUSZENIE na liniach jednego znaleziska - adres dopisany do jego pola Reguła']);
   assert.deepStrictEqual(bindViolations(text).fixes, [], 'nothing left to bind');
@@ -1419,4 +1453,13 @@ test('a refusal explains a rule once and a copied skeleton note is dropped', () 
   const note = require('./review-bundle.cjs').skeletonRangeNote;
   const part = ['<!-- checklist: src/a.ts', `[x] general#1-3 — OK (brak wystąpień)${note}`, '-->'].join('\n');
   assert.strictEqual(normalizePart(part).text.split('\n')[1], '[x] general#1-3 — OK (brak wystąpień)');
+});
+
+test('a field the fixers extended is read back as every address it holds, and so is a comma list a walker wrote', () => {
+  const { bindViolations, partReport } = require('./check-part.cjs');
+  const part = (rule) => ['## src/a.ts', '', '🟡 **Medium**', '- **Linia:** 12', '- **Problem:** Literał.', '- **Reguła:** ' + rule, '- **Expected Result:** Klucz.', '',
+    '<!-- checklist: src/a.ts', '[x] i18n#9 — NARUSZENIE (L12)', '[x] general#2 — NARUSZENIE (L12)', '-->'].join('\n');
+  const addresses = (text) => partReport(text).files.flatMap((f) => f.findings.flatMap((x) => (x.tags || []).filter((t) => t.address).map((t) => t.address.id + '#' + t.address.n)));
+  assert.deepStrictEqual(addresses(bindViolations(part('i18n#9')).text), ['i18n#9', 'general#2']);
+  assert.deepStrictEqual(addresses(part('i18n#9, general#2')), ['i18n#9', 'general#2']);
 });

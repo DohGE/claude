@@ -136,3 +136,11 @@ test('a launch keeps what it was given and made in the run file, and --resume ta
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).targets.find((x) => x.branch === 'part-2').launch.errors, ['refused']);
   assert.throws(() => launch.parseArgs(['--run=r', '--branch=b', '--resume=maybe']), /--resume takes yes or no/);
 });
+
+test('--safe-only is yes or no, defaults to no, and is one of the placeholders the briefs get', () => {
+  const launcher = require('./fixpr-launch.cjs');
+  assert.strictEqual(launcher.parseArgs(['--run=r.json', '--branch=a']).safeOnly, 'no');
+  assert.strictEqual(launcher.parseArgs(['--run=r.json', '--branch=a', '--safe-only=yes']).safeOnly, 'yes');
+  assert.throws(() => launcher.parseArgs(['--run=r.json', '--branch=a', '--safe-only=maybe']), /--safe-only takes yes or no/);
+  assert.ok(launcher.briefNames.includes('SAFE_ONLY'));
+});

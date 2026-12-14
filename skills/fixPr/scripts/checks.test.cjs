@@ -473,6 +473,8 @@ test('a failed step gets an excerpt of its failure lines alone, and the step poi
   const step = stepNamed(result, 'test');
   assert.strictEqual(step.errorsPath, path.join(outDir, 'test.errors.log'));
   const excerpt = fs.readFileSync(step.errorsPath, 'utf8');
+  // The head of the excerpt rides in the result: the first failures without opening the file.
+  assert.ok(step.errorsHead && excerpt.startsWith(step.errorsHead.split('\n… (')[0]), 'errorsHead opens the excerpt');
   for (const kept of ['FAIL src/foo.spec.ts', '● Foo › adds', 'Received: 4', 'src/foo.spec.ts:4:21', 'Tests:       1 failed']) {
     assert.ok(excerpt.includes(kept), `${kept} is missing from:\n${excerpt}`);
   }

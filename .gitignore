@@ -5,3 +5,4 @@ skills/codeReview/reports/
 .claude/.headroom_wrap_owners.json
 .claude/.headroom_wrap_marker.json
 skills/fixPr/reports/
+*.stackdump

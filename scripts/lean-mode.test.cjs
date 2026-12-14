@@ -366,3 +366,21 @@ test('the activate entry point marks the session through the CLI', (t) => {
   assert.strictEqual(res.stdout, '');
   assert.ok(fs.existsSync(path.join(dir, SID)));
 });
+
+test('a doh skill started in a heavy conversation says so once; a light one, a sub-agent\'s turn and DOH_LEAN_CONTEXT=off say nothing', async (t) => {
+  const dir = tempDir(t, 'lean-context-');
+  const turn = (read, extra = '') => JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: 10, cache_read_input_tokens: read, cache_creation_input_tokens: 5, output_tokens: 1 } } }).replace(/^\{/, '{' + extra);
+  const heavy = path.join(dir, 'heavy.jsonl');
+  fs.writeFileSync(heavy, [turn(1000), turn(400000), turn(50, '"isSidechain":true,'), '{"type":"user"}', ''].join('\n'));
+  const light = path.join(dir, 'light.jsonl');
+  fs.writeFileSync(light, [turn(400000), turn(20000), ''].join('\n'));
+  assert.strictEqual(lm.contextTokens(heavy), 400015);
+  assert.strictEqual(lm.contextTokens(light), 20015);
+  assert.strictEqual(lm.contextTokens(path.join(dir, 'none.jsonl')), 0);
+  const env = (name) => ({ DOH_LEAN_STATE_DIR: path.join(dir, name), DOH_LEAN_HEADROOM: 'off' });
+  const out = await lm.activate({ input: { session_id: SID, transcript_path: heavy }, env: env('a') });
+  assert.match(out.systemMessage, /about 400k tokens/);
+  assert.strictEqual(await lm.activate({ input: { session_id: SID, transcript_path: heavy }, env: env('a') }), null, 'once a session');
+  assert.strictEqual(await lm.activate({ input: { session_id: SID, transcript_path: light }, env: env('b') }), null);
+  assert.strictEqual(await lm.activate({ input: { session_id: SID, transcript_path: heavy }, env: { ...env('c'), DOH_LEAN_CONTEXT: 'off' } }), null);
+});

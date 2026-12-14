@@ -357,6 +357,20 @@ function truncateLog(output) {
 // when nothing in the output looks like a failure at all.
 const maxErrorLines = 200;
 const maxErrorLineChars = 400;
+// The head of that excerpt, carried in the step's result as `errorsHead`: the first failures are
+// what most repairs start from, and an agent that has them in the gate's JSON does not open the
+// file, parse the JSON with `node -e` or `tail` the log to see them (47 such calls in one month's
+// runs, 2026-11-12..12-11). The whole excerpt stays at `errorsPath`.
+const headErrorLines = 12;
+const headErrorChars = 1200;
+function headOf(excerpt) {
+  const lines = String(excerpt || '').trimEnd().split('\n');
+  let head = lines.slice(0, headErrorLines).join('\n');
+  const cut = head.length > headErrorChars;
+  if (cut) head = head.slice(0, headErrorChars);
+  const rest = lines.length - headErrorLines;
+  return rest > 0 || cut ? `${head}\n… (${rest > 0 ? `+${rest} lines, ` : ''}the rest: errorsPath)` : head;
+}
 const bodyLines = 20;
 const tailLines = 40;
 
@@ -1750,11 +1764,14 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
   // ones the rest usually follow from, are what truncation drops.
   const errorsAt = path.join(outDir, `${spec.step}.errors.log`);
   let errorsPath = null;
+  let errorsHead = null;
   try {
     if (status === 'failed') {
       // A timeout is the failure itself, and nothing the command printed says so.
       const lead = timedOut ? `(${timeoutSaid}; what it printed${outcome.lintDaemon ? '' : ' until then'}:)\n` : '';
-      fs.writeFileSync(errorsAt, `${lead}${(errorsText !== null ? String(errorsText || '').trim() : extractErrors(outcome.output)) || '(the command printed nothing)'}\n`, 'utf8');
+      const excerpt = `${lead}${(errorsText !== null ? String(errorsText || '').trim() : extractErrors(outcome.output)) || '(the command printed nothing)'}\n`;
+      errorsHead = headOf(excerpt);
+      fs.writeFileSync(errorsAt, excerpt, 'utf8');
       errorsPath = errorsAt;
     } else if (fs.existsSync(errorsAt)) {
       // Left by a red pass of a --only run; a green step pointing at errors would lie.
@@ -1776,6 +1793,7 @@ function recordStep(result, spec, { script, display, outcome, durationMs, timeou
     durationMs,
     logPath,
     errorsPath,
+    errorsHead,
     truncated: log.truncated,
     // What the reaper did belongs in the reason, not only in the logs: a step that
     // timed out AND left something running is a different problem from one that just

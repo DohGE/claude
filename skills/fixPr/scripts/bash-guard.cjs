@@ -118,6 +118,19 @@ function decide(command) {
   return null;
 }
 
+// A command refused only for its leading `cd` into the worktree runs as the subshell the refusal
+// asks for: `cd W && npx jest a` → `(cd W && npx jest a)`. A refusal costs the agent a turn to
+// type those two brackets - 14 of one month's refused calls (2026-11-12..12-11). A here-document
+// and a command sent to the background keep their refusal: their last line is not safely closed.
+const cdRefusal = 'a `cd` into the worktree';
+function rewrite(command) {
+  const text = String(command || '').trim();
+  const reason = decide(text);
+  if (!reason || !reason.includes(cdRefusal) || /<<|&\s*$/.test(text)) return null;
+  const wrapped = `(${text})`;
+  return decide(wrapped) === null ? wrapped : null;
+}
+
 function main() {
   let raw = '';
   process.stdin.setEncoding('utf8');
@@ -126,7 +139,22 @@ function main() {
     let reason = null;
     try {
       const input = JSON.parse(raw || '{}');
-      if (input && input.tool_name === 'Bash') reason = decide(input.tool_input && input.tool_input.command);
+      if (input && input.tool_name === 'Bash') {
+        const args = input.tool_input || {};
+        const wrapped = rewrite(args.command);
+        if (wrapped) {
+          process.stdout.write(JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'allow',
+              updatedInput: { ...args, command: wrapped },
+              additionalContext: 'doh (fixPr): the command ran inside a subshell, `( … )`, so that no shell stays standing in the worktree - write it that way, or with `git -C`.',
+            },
+          }), () => process.exit(0));
+          return;
+        }
+        reason = decide(args.command);
+      }
     } catch {
       reason = null;
     }
@@ -138,6 +166,6 @@ function main() {
   });
 }
 
-module.exports = { decide, segments };
+module.exports = { decide, segments, rewrite };
 
 if (require.main === module) main();

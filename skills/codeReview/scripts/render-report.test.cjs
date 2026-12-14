@@ -2116,3 +2116,12 @@ test('a finding on lines a later part of a stack changes is marked with the stac
   assert.strictEqual(rr.attachStack(report, null), 0);
   assert.strictEqual(rr.parseArgs(['--report=r.md', '--stack=r.stack.json']).stack, 'r.stack.json');
 });
+
+test('parseRuleField reads a comma list of addresses as that many addresses, and leaves rule text with commas alone', () => {
+  const ids = (value) => rr.parseRuleField(value).map((t) => (t.address ? t.address.id + '#' + t.address.n : 'text'));
+  assert.deepStrictEqual(ids('unit-tests#12, code-quality#1'), ['unit-tests#12', 'code-quality#1']);
+  assert.deepStrictEqual(ids('unit-tests#12,code-quality#1; general#2'), ['unit-tests#12', 'code-quality#1', 'general#2']);
+  assert.deepStrictEqual(ids('unit-tests#12 i code-quality#1'), ['unit-tests#12', 'code-quality#1']);
+  assert.deepStrictEqual(ids('security → brak sekretów, tokenów i haseł'), ['text']);
+  assert.deepStrictEqual(ids('unit-tests#12, bo test nie jest izolowany'), ['text']);
+});

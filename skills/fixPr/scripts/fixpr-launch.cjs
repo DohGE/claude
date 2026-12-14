@@ -18,7 +18,7 @@
 // on, errors) is kept on the target in the run file: a run whose orchestrator died is resumed from
 // it (fixpr-resume.cjs), and --resume=yes there takes the worktree the stopped run left as it is.
 //
-// Usage: node fixpr-launch.cjs --run=<fixpr-run-*.json> --branch=<branch> [--push=yes|no] [--language=<name>] [--resume=yes|no]
+// Usage: node fixpr-launch.cjs --run=<fixpr-run-*.json> --branch=<branch> [--push=yes|no] [--language=<name>] [--resume=yes|no] [--safe-only=yes|no]
 // Prints one JSON object: { branch, worktree, promptPath, visualBrief, landBrief, varsPath, installed,
 // linked, heldBy, localBranch, mainBroken, reused, skipped, resultPath, ci, warnings, errors }.
 // `skipped` ({ reason: "no-comments-ci-green", sha }): nothing to fix and CI green on the head - no
@@ -37,12 +37,12 @@ const { updateRunFile } = require('./run-file.cjs');
 const skillDir = path.resolve(__dirname, '..');
 const references = path.join(skillDir, 'references');
 // The placeholders this script fills (render-agent-prompt.test.cjs reads them as fixPr's contract).
-const briefNames = ['ROOT', 'BRANCH', 'BASE', 'PR_NUMBER', 'PR_URL', 'COMMENTS', 'REPORT', 'CHECKS_DIR', 'COMMIT_MESSAGE', 'COMMIT_PREFIX', 'PROJECT', 'SKILL_DIR', 'PUSH', 'INSTALLED', 'LANGUAGE', 'LANDING', 'RULEBOOK', 'ABOVE', 'LOCAL', 'TASK', 'MEDIA', 'VISUAL', 'PRIORITY', 'RESTORE', 'WORKERS', 'VISUAL_BRIEF', 'LAND_BRIEF'];
+const briefNames = ['ROOT', 'BRANCH', 'BASE', 'PR_NUMBER', 'PR_URL', 'COMMENTS', 'REPORT', 'CHECKS_DIR', 'COMMIT_MESSAGE', 'COMMIT_PREFIX', 'PROJECT', 'SKILL_DIR', 'PUSH', 'INSTALLED', 'LANGUAGE', 'LANDING', 'RULEBOOK', 'ABOVE', 'LOCAL', 'TASK', 'MEDIA', 'VISUAL', 'PRIORITY', 'RESTORE', 'WORKERS', 'VISUAL_BRIEF', 'LAND_BRIEF', 'SAFE_ONLY'];
 // A part with this many items or more splits them among workers (split-work.cjs).
 const workersFrom = 12;
 
 function parseArgs(argv) {
-  const args = { run: '', branch: '', push: 'yes', language: 'English', resume: 'no' };
+  const args = { run: '', branch: '', push: 'yes', language: 'English', resume: 'no', safeOnly: 'no' };
   const unknown = [];
   for (const arg of argv) {
     const m = arg.match(/^--([a-z-]+)=(.*)$/);
@@ -51,12 +51,14 @@ function parseArgs(argv) {
     else if (m[1] === 'branch') args.branch = m[2];
     else if (m[1] === 'push') args.push = m[2];
     else if (m[1] === 'language') args.language = m[2];
+    else if (m[1] === 'safe-only') args.safeOnly = m[2];
     else if (m[1] === 'resume') args.resume = m[2];
     else unknown.push(arg);
   }
-  if (unknown.length) throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --run, --branch, --push, --language, --resume).`);
+  if (unknown.length) throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --run, --branch, --push, --language, --resume, --safe-only).`);
   if (!args.run || !args.branch) throw new Error('--run and --branch are required.');
   if (!['yes', 'no'].includes(args.push)) throw new Error('--push takes yes or no.');
+  if (!['yes', 'no'].includes(args.safeOnly)) throw new Error('--safe-only takes yes or no.');
   if (!['yes', 'no'].includes(args.resume)) throw new Error('--resume takes yes or no.');
   return args;
 }
@@ -93,6 +95,7 @@ function recordLaunch(runFile, branch, out, options) {
       if (!t) return;
       t.launch = {
       at: new Date().toISOString(), push: options.push || 'yes', language: options.language || 'English', worktree: out.worktree || null,
+      ...(options.safeOnly === 'yes' ? { safeOnly: 'yes' } : {}),
       ...(out.localBranch ? { localBranch: out.localBranch } : {}), ...(out.heldBy ? { heldBy: out.heldBy } : {}), ...(out.reused ? { reused: true } : {}),
       ...(out.skipped ? { skipped: out.skipped } : {}),
       // The reason travels with it: fixpr-summary.cjs puts it first, for the user to repair.
@@ -196,6 +199,8 @@ function launchTarget(options, deps = {}) {
     WORKERS: (counts.candidates || 0) >= workersFrom ? 'yes' : 'no',
     VISUAL_BRIEF: `${stem}-visual.md`,
     LAND_BRIEF: `${stem}-land.md`,
+    // `--safe-only`: only the fixes that cannot change what the code does (fix-agent.md).
+    SAFE_ONLY: options.safeOnly === 'yes' ? 'yes' : 'no',
   };
   fs.mkdirSync(target.checksDir, { recursive: true });
   const varsPath = path.join(target.checksDir, 'brief-vars.json');

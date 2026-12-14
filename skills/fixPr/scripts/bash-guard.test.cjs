@@ -26,6 +26,16 @@ test('a shell read of a fix worktree is refused, with the tool to use instead', 
   }
 });
 
+test('a command refused only for its leading cd is rewritten into a subshell; other refusals stay', () => {
+  assert.strictEqual(guard.rewrite(`cd "${W}" && npx jest a.spec.ts`), `(cd "${W}" && npx jest a.spec.ts)`);
+  assert.strictEqual(guard.rewrite(`(cd "${W}" && npx jest a.spec.ts)`), null, 'nothing to rewrite');
+  assert.strictEqual(guard.rewrite(`cd "${W}" && cat a.ts`), null, 'a shell read stays refused');
+  assert.strictEqual(guard.rewrite(`cd "${W}" && npm ci`), null, 'an install stays refused');
+  assert.strictEqual(guard.rewrite(`cd "${W}" && node - <<'EOF'\n1\nEOF`), null, 'a here-document is left alone');
+  assert.strictEqual(guard.rewrite(`cd "${W}" && npx jest a &`), null, 'a background command is left alone');
+  assert.strictEqual(guard.rewrite('cd /c && ls'), null, 'not a fix worktree');
+});
+
 test('a cd into a fix worktree that outlives the command is refused; a subshell and a cd away are fine', () => {
   assert.match(guard.decide(`cd "${W}" && npx jest a.spec.ts`), /subshell/);
   assert.strictEqual(guard.decide(`(cd "${W}" && npx jest a.spec.ts)`), null);

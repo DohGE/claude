@@ -96,3 +96,83 @@ test('parseArgs needs the stack and a message to title the pull requests with', 
   assert.throws(() => parseArgs(['--root=/w', '--task-dir=/s', '--branch=B', '--base=master', '--parts=1', '--message=x']), /at least two/);
   assert.throws(() => parseArgs(['--root=/w', '--task-dir=/s', '--branch=B', '--base=master', '--parts=2']), /--message is required/);
 });
+
+// A repository of three stacked part commits, as git answers finish-split-pr's questions about it.
+function namedSeams({ remote = {}, subjects = {} } = {}) {
+  const s = seams();
+  const made = [];
+  s.made = made;
+  s.git = (args) => {
+    const ok = (stdout = '') => ({ status: 0, out: stdout, stdout });
+    const key = args.join(' ');
+    let m;
+    if ((m = key.match(/^rev-parse --verify --quiet refs\/heads\/DPXN-1-part-(\d)\^\{commit\}$/))) return ok(`old${m[1]}`);
+    if ((m = key.match(/^rev-parse --verify --quiet old(\d)\^\{tree\}$/))) return ok(`tree${m[1]}`);
+    if ((m = key.match(/^rev-parse --verify --quiet old(\d)\^$/))) return ok(m[1] === '1' ? 'base0' : `old${Number(m[1]) - 1}`);
+    if ((m = key.match(/^log -1 --format=%B old(\d)$/))) return ok(`feat(DPXN-1): Nodes details (part ${m[1]}/3)`);
+    if ((m = key.match(/^log -1 --format=%s (\S+)$/))) return ok(subjects[m[1]] || 'somebody else');
+    if (args[0] === 'check-ref-format') return /\s|\.\./.test(args.at(-1)) ? { status: 1, out: '', stdout: '' } : ok();
+    if (args[0] === 'commit-tree') { made.push({ tree: args[1], parent: args[3], message: args[5] }); return ok(`new${made.length}`); }
+    if (args[0] === 'ls-remote') return ok(remote[args.at(-1)] ? `${remote[args.at(-1)]}\t${args.at(-1)}` : '');
+    if (args[0] === 'fetch') return ok();
+    if (args[0] === 'push') { s.calls.order.push(`push ${args.at(-1)}`); s.calls.push.push(args); return ok(); }
+    return { status: 1, out: `unexpected git ${key}`, stdout: '' };
+  };
+  return s;
+}
+
+test('a part the user named is published under its own branch and commit message, the working branches untouched', (t) => {
+  const s = namedSeams();
+  s.names = [{ branch: 'DPXN-11921', message: 'feat(DPXN-11921): Nutanix' }, { branch: 'DPXN-11920' }, { message: 'feat(DPXN-12043): Hyper-V' }];
+  const out = finishSplitPr(options(taskDir(t)), s);
+  assert.strictEqual(out.ok, true, out.lines.join('\n'));
+  assert.deepStrictEqual(s.made, [
+    { tree: 'tree1', parent: 'base0', message: 'feat(DPXN-11921): Nutanix' },
+    { tree: 'tree2', parent: 'new1', message: 'feat(DPXN-1): Nodes details (part 2/3)' },
+    { tree: 'tree3', parent: 'new2', message: 'feat(DPXN-12043): Hyper-V' },
+  ], 'the same trees, renamed, each on the renamed part before it');
+  assert.deepStrictEqual(s.calls.push.map((a) => a.slice(1)), [
+    ['--force-with-lease=refs/heads/DPXN-11921:', 'origin', 'new1:refs/heads/DPXN-11921'],
+    ['--force-with-lease=refs/heads/DPXN-11920:', 'origin', 'new2:refs/heads/DPXN-11920'],
+    ['--force-with-lease=refs/heads/DPXN-1-part-3:', 'origin', 'new3:refs/heads/DPXN-1-part-3'],
+  ]);
+  assert.deepStrictEqual(s.calls.prs.map((p) => [p.head, p.base, p.title]), [
+    ['DPXN-11921', 'master', 'feat(DPXN-11921): Nutanix'],
+    ['DPXN-11920', 'DPXN-11921', 'feat(DPXN-1): Nodes details (part 2/3)'],
+    ['DPXN-1-part-3', 'DPXN-11920', 'feat(DPXN-12043): Hyper-V']]);
+  assert.ok(out.lines.includes('NAMED 1 DPXN-11921 feat(DPXN-11921): Nutanix'));
+});
+
+test('a named branch that holds other work on origin is never overwritten; one this flow published is', (t) => {
+  const foreign = namedSeams({ remote: { 'refs/heads/DPXN-11921': 'r1' } });
+  foreign.names = [{ branch: 'DPXN-11921' }, {}, {}];
+  const refused = finishSplitPr(options(taskDir(t)), foreign);
+  assert.strictEqual(refused.ok, false);
+  assert.match(refused.lines.at(-1), /^PUSH_FAILED DPXN-11921 holds other work on origin \("somebody else"\)/);
+  assert.strictEqual(foreign.calls.prs.length, 0);
+  const again = namedSeams({ remote: { 'refs/heads/DPXN-11921': 'r1' }, subjects: { r1: 'feat(DPXN-1): Nodes details (part 1/3)' } });
+  again.names = [{ branch: 'DPXN-11921' }, {}, {}];
+  assert.strictEqual(finishSplitPr(options(taskDir(t)), again).ok, true);
+  assert.deepStrictEqual(again.calls.push[0].slice(1), ['--force-with-lease=refs/heads/DPXN-11921:r1', 'origin', 'old1:refs/heads/DPXN-11921']);
+  assert.deepStrictEqual(again.calls.push[1], ['push', '--force-with-lease', '-u', 'origin', 'DPXN-1-part-2'], 'a part with no name goes as before');
+});
+
+test('names that cannot be published stop the flow before a push; the names come from the override file, else from the form', (t) => {
+  const twice = namedSeams();
+  twice.names = [{ branch: 'DPXN-2' }, { branch: 'DPXN-2' }, {}];
+  assert.match(finishSplitPr(options(taskDir(t)), twice).lines.at(-1), /^PR_FAILED part 2: the branch DPXN-2 is named twice/);
+  const bad = namedSeams();
+  bad.names = [{ branch: 'a..b' }, {}, {}];
+  assert.match(finishSplitPr(options(taskDir(t)), bad).lines.at(-1), /^PR_FAILED part 1: a\.\.b is no branch name/);
+  assert.strictEqual(twice.calls.push.length + bad.calls.push.length, 0);
+  const { readNames } = require('./finish-split-pr.cjs');
+  const session = taskDir(t);
+  const dir = path.join(session, 'tasks', 't1');
+  fs.mkdirSync(dir, { recursive: true });
+  assert.strictEqual(readNames({ taskDir: dir, parts: 2 }), null, 'no state, no names');
+  fs.writeFileSync(path.join(session, 'pipeline-state.json'), JSON.stringify({ tasks: [{ id: 't1', step1: { taskSplit: '1. API on branch DPXN-2\n2. UI' } }] }));
+  assert.deepStrictEqual(readNames({ taskDir: dir, parts: 2 }), [{ branch: 'DPXN-2' }, {}]);
+  assert.strictEqual(readNames({ taskDir: dir, parts: 3 }), null, 'another count of parts than the run built: not these names');
+  fs.writeFileSync(path.join(dir, 'part-names.json'), JSON.stringify([{ message: 'feat: A' }, null]));
+  assert.deepStrictEqual(readNames({ taskDir: dir, parts: 2 }), [{ message: 'feat: A' }, {}]);
+});

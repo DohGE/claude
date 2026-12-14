@@ -115,6 +115,24 @@ The first tool call of a doh skill verifies that `ANTHROPIC_BASE_URL` points at 
 If it does not, the user sees one warning for that session, and the skill runs on without compression.
 Set `DOH_LEAN_HEADROOM=off` to skip the check.
 
+The same first tool call reads how much the conversation already holds.
+From about 150k tokens on the user sees one more warning: a run's orchestrator reads its whole conversation again on every turn, so a doh skill costs least after `/clear`.
+Four sessions of one month (2026-11-12..12-11) ran a skill in a conversation of 366-819k tokens and read 383M tokens of cache in the main thread alone.
+Set `DOH_LEAN_CONTEXT=off` to skip that warning.
+
+### What a session loads
+
+Every sub-agent of a run starts with the session's whole setup in its context: the instructions of each connected MCP server and the user's and the project's `CLAUDE.md`.
+In that month's runs it came to about 7k characters of MCP instructions and 14k of `CLAUDE.md` for each of 1091 sub-agents.
+A session that only runs doh needs none of the MCP servers but `headroom`: start it with the others disabled (`/mcp`, or a settings profile without them), and keep `CLAUDE.md` to what an agent must know.
+
+### What a run cost
+
+    node "<plugin>/scripts/session-metrics.cjs" --session=<session id> [--out=<file>]
+
+prints, from the session's transcripts, the tokens and turns of the main conversation and of every sub-agent by type and model, the ten heaviest conversations, the turns that only waited, codeReview's refused parts by reason, tool errors and what the shell calls did.
+Run it in a fresh conversation, not in the one it measures.
+
 ### Undo
 
     headroom unwrap claude
