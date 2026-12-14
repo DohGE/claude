@@ -117,6 +117,18 @@ the scripts save every output, and a second commit is what once dropped a task's
 
        node "<SKILL_DIR>/scripts/finish-split-pr.cjs" --root="<ROOT>" --project="<PROJECT>" --task-dir="<SESSION>/tasks/T" --branch=<branch> --base=<BASE> --parts=<N> "--message=<the message>"
 
+   A part whose line of the split names its own branch or commit message ("branch DPXN-11921 z
+   feat(DPXN-11921): …", "… z commit message feat(…): … oraz na branchu …" — `task-info.cjs` →
+   `split.names`, one entry per part) is published under them by the same call: the script reads
+   the form itself, commits the part's tree again with that message on the published part before
+   it, pushes it to that branch (`NAMED <n> <branch> <subject>`, then `PUSHED <branch>`) and titles
+   the pull request after it. You pass nothing for it and rename nothing by hand; the working
+   branches `<branch>-part-<n>` and their `(part n/N)` subjects stay local, for the fix-ups. Check
+   `split.names` against the lines BEFORE the call: where the reading missed what the user wrote,
+   write `<SESSION>/tasks/T/part-names.json` — one `{"branch":"…","message":"…"}` (either key, or
+   `null`) per part, the user's words verbatim — and the script takes that file. On 2026-12-11 three
+   parts went out as `DPXN-11921-part-1..3` with `(part n/3)` titles although the form named a
+   branch and a message for each, and the user had every one renamed.
    It folds what is still staged into its part (`split-fixups.cjs`'s line; after `FIXUPS_KEPT` the
    rest is amended into the last part through the pre-commit gate), verifies every part
    (`verify-parts.cjs`: `PART <n> GREEN | RED <step>=<errorsPath> | BLOCKED <reason>`, then
@@ -129,6 +141,9 @@ the scripts save every output, and a second commit is what once dropped a task's
      and tell the user which part and which step: their call, as for a red pre-commit — a
      regression-fix agent (the `PART <n> RED …` line in its prompt; then press "Try again"), or
      their own fix.
+   - `PUSH_FAILED <branch> holds other work on origin (…)` → a branch the user named exists on
+     origin with commits that are not this task's; nothing was pushed. POST `pr` `failed` with that
+     line and ask the user which name the part takes (then `part-names.json` and "Try again").
    - `PARTS_BLOCKED`, `PRECOMMIT_FAILED`, `PRECOMMIT_TIMEOUT`, `COMMIT_REFUSED`, `PUSH_FAILED`,
      `PR_FAILED` → POST `pr` `failed` with that line, as in point 3; pull requests already opened
      stay, and "Try again" finds them (`PR_EXISTS`). A timeout (`PRECOMMIT_TIMEOUT`, `PART <n>

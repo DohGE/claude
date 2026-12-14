@@ -1,7 +1,7 @@
 ---
 name: fixPr
 description: Use when the user wants one or more pull requests brought to a clean state - takes a list of branches separated by `;` or `,` like codeReview, fixes every UNRESOLVED review thread and the pull request conversation from the GitHub API AND every red command in the project's own lint/typecheck/unit-test/build gate, in a background sub-agent per branch inside its own git worktree, and lands one commit named after the pull request title, rebased onto the base - a stack of pull requests (each based on another one's branch) lands bottom-up, each part moved onto its landed parent; with --local=<ids> it fixes those findings of the branch's doh codeReview reports instead of the pull request comments
-argument-hint: "<branch>[;<branch>…] [--local=<id>[,<id>…]] [--task=\"<change>\"] [--restack] [--resume[=<runPath>]] [--dry-run] [--no-push] [--no-reply] [--keep-worktree] [--project=<path>]"
+argument-hint: "<branch>[;<branch>…] [--local=<id>[,<id>…]] [--task=\"<change>\"] [--restack] [--safe-only] [--resume[=<runPath>]] [--dry-run] [--no-push] [--no-reply] [--keep-worktree] [--project=<path>]"
 hooks:
   PreToolUse:
     - hooks:
@@ -122,6 +122,12 @@ Without that tool, re-read the file or re-run the command with narrower output.
   never copy a value, a sha or a verdict from one answer into another call by hand.
 - Every `restack.cjs` call that acts on a target takes `--run=<runPath>` and the branch: the worktree,
   parent, tips and checks folder come from the run file. You never copy shas by hand.
+- Your own conversation is read again on every turn, by you. After a dispatch you end the turn and
+  wait for the completion notification - never a turn that only looks whether an agent is done (53
+  such turns in the main threads of one month's runs). What an agent or a script wrote to a file you
+  take from the script that reads it, never by printing the file. Tools that are deferred - the
+  headroom retrieve tool, `SendMessage`, `TaskStop` - you load in ONE `ToolSearch` call when the run
+  starts: a call in the middle of a run puts the tool list anew into every later turn (25 such calls).
 - A run that stopped half way (the session died, the orchestrator was killed) goes on with
   `--resume` (Step 1b), never by hand. On 2026-11-18 a hand push after a crash skipped the
   `keep-base` check, and the bottom part conflicted with its base on GitHub.
@@ -155,6 +161,12 @@ Without that tool, re-read the file or re-run the command with narrower output.
      go on with a run whose orchestrator stopped, from its files - Step 1b, instead of Steps 2-4.
      It takes no branch list; `--no-push`, `--no-reply`, `--keep-worktree` and `--project` still
      apply, `--dry-run` makes it name the steps only.
+   - `--safe-only` → `SAFE_ONLY=yes`: fix only what cannot change what the code does (renames,
+     types, dead code, formatting, translation keys, tests, attributes); an item whose fix would
+     restructure code or change behaviour is verdicted `rejected` with the ground `safe-only: …` and
+     listed in the summary for the user to decide. The same wish in the user's own words ("tylko
+     poprawki, które nie zmieniają działania", "bez refactoru") is this flag. Every launch of the
+     run then takes `--safe-only=yes` (Step 3); a resumed run keeps what its launches were given.
    - `--restack` → `RESTACK=yes`: before anything else, move the whole stack the named branches
      belong to onto the newest base, bottom-up (Step 2a). The fixes then land once, on code that is
      already current - on 2026-11-06 a fix run followed by "now rebase all 5" built every part four
@@ -311,7 +323,7 @@ the run goes on, and the agents meet the red gate themselves.
 Start every target's launch in the background (Bash, `run_in_background: true`), one call each, in
 `targets` order (the bottom of a stack first), without waiting for any of them:
 
-    node "<SKILL_DIR>/scripts/fixpr-launch.cjs" --run="<runPath>" --branch="<branch>" --push=<yes|no> --language=<language>
+    node "<SKILL_DIR>/scripts/fixpr-launch.cjs" --run="<runPath>" --branch="<branch>" --push=<yes|no> --language=<language> [--safe-only=yes]
 
 A launch in the foreground blocks every launch after it: on 2026-11-18 one part's install ran past
 the 600 s tool timeout and held the launches of the three parts above it. The launches run side by

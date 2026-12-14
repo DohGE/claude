@@ -16,10 +16,20 @@ Project rulebook: `{{RULEBOOK}}` | User language: `{{LANGUAGE}}` | Findings of a
   Two workers editing one file at once lose one of the edits.
 - Never `cd`: every command takes `git -C "{{ROOT}}"` or an absolute path; a tool that needs a working
   directory runs in a subshell, `(cd "{{ROOT}}" && …)`.
-- Read files with Read, search with Grep and Glob - never `cat`, `sed`, `grep` or `ls` in the shell.
-  Edit only what you Read.
+- Read files with Read, search with Grep and Glob - never `cat`, `sed`, `grep` or `ls` in the shell
+  (a shell read took 12-18 s a call in a month's runs, a Read one). Edit only what you Read.
+- Calls that do not depend on each other go in ONE message: the Reads of every file of an item, the
+  Greps for its uses, the Edits of one file. Three of four turns of a month's workers held one call,
+  and every turn reads this whole conversation again.
+- Edits you repeat over many files are still Edits, several in one message - never a script of your
+  own that rewrites files: it skips the check every Edit and Write of this run goes through.
 - No gate, no `git add`, no commit, no self-review, no `node_modules` install: the fix agent runs all
-  of them over the whole change after you.
+  of them over the whole change after you. A spec you changed, or the spec of a file you changed, you
+  may run - through the gate's script, never `npx jest` or `ng test` by hand (a linked `node_modules`
+  has no `npx jest`, and plain jest lacks the project's setup):
+  `node "{{SKILL_DIR}}/scripts/checks.cjs" --root="{{ROOT}}" --out-dir="{{GROUP_RESULT}}.checks" --specs=<spec>[,<spec>…]`
+  (repository-relative paths). Its JSON carries the verdict and, for a red step, `errorsHead` - the
+  first failures; the whole excerpt is the file at `errorsPath`.
 - Translation files: only the base language (`en.json`), and only through `needs`.
 
 ## The work
@@ -34,7 +44,18 @@ Project rulebook: `{{RULEBOOK}}` | User language: `{{LANGUAGE}}` | Findings of a
      `stale`, or one whose code no longer holds the problem) already satisfied by the code as it stands.
    A finding is a request the user chose: never `answered` unless the code already does what
    `expected` says.
-2. {{#if RULEBOOK=none}}The project ships no rulebook: do not search for project rules.{{/if}}{{#if RULEBOOK!=none}}Before your first edit of a file, run `node "{{SKILL_DIR}}/../implementNewFeature/scripts/match-instructions.cjs" --project="{{ROOT}}" --files="<project-relative path>"` and read the `projectRules` file it returns for that path (files of one kind share one).{{/if}}
+{{#if SAFE_ONLY=yes}}
+   - **Safe fixes only (`--safe-only`).** The user asked for the fixes that cannot change what the code
+     does. An item is `fixed` only when its fix is local and behaviour-neutral: a rename, a type, an
+     import, dead code, formatting, a translation key, a test's wording or structure, a comment, an
+     accessibility or `data-test` attribute. An item whose fix moves or merges code between files,
+     extracts a shared util, component, service or store, changes a public signature, a selector, a
+     route, a request, a condition or what the user sees is NOT applied: verdict `rejected`, ground
+     `safe-only: <what the fix would restructure or change>`. The run's summary lists those for the
+     user to decide - three times in one month the user struck them from the list by hand
+     (2026-12-01, 12-08, 12-11). When in doubt whether a fix is neutral, it is not.
+{{/if}}
+2. {{#if RULEBOOK=none}}The project ships no rulebook: do not search for project rules.{{/if}}{{#if RULEBOOK!=none}}Before your first edit, run ONE `node "{{SKILL_DIR}}/../implementNewFeature/scripts/match-instructions.cjs" --project="{{ROOT}}" --files="<project-relative path>,<path>,…"` naming every file your items touch, and Read the `projectRules` files it returns in ONE message (files of one kind share one); a file you only then find you must edit gets a call of its own.{{/if}}
 3. Fix the code item by item, changing only what the item is about.
 4. A rename or removal you made: `node "{{SKILL_DIR}}/scripts/symbol-uses.cjs" --root="{{ROOT}}" --names="<old names>"`;
    fix every leftover inside your folders, and put each one outside them into `needs`.
@@ -43,4 +64,6 @@ Project rulebook: `{{RULEBOOK}}` | User language: `{{LANGUAGE}}` | Findings of a
        {"type":"result","group":{{GROUP}},"verdicts":[{"item":"thread:<id>|finding:<id>","verdict":"fixed|rejected|answered","ground":"<for rejected and answered>"}],"changed":["<repo-relative path>",…],"needs":[{"item":"<item>","path":"<repo-relative path>","change":"<what has to change there and why>"}],"renamed":[{"symbol":"<old>","change":"removed|renamed to <new>|signature: <what>"}],"uiUnverified":[{"path":"<template or stylesheet>","item":"<item>"}],"summary":"<in {{LANGUAGE}}: what you changed>"}
 
    Nothing you could not finish is left unsaid: an item with no verdict is reported to the user as
-   unhandled.
+   unhandled. The Write tool stores the text you give it as it is: never read the file back or run
+   `node -e "JSON.parse(…)"` on it to see that it parses (44 such calls in a month's runs, each a
+   turn) - the fix agent's script reads it and names a fault.

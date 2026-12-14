@@ -219,7 +219,9 @@ than one agent — step 5: `prepare`, `author` (with `--spec`), `verify`; step 9
 and `--language` may be left out once the run has one (Setup, point 5). Without `--render` it
 prints what a retry or a spawn needs to know: every agent's resolved model, effort and directive,
 the walker flags, `skipped`, `split`, and with `--step=N` the user's lines of that step's chat
-since its last failure (`step.userAfterFailure`). Render again for every spawn, a retry's
+since its last failure (`step.userAfterFailure`). A render that succeeds leaves
+`Agent starting: <step>[ - <phase>] (<model>, effort <effort>)` in the step's log, so the user sees
+which agent starts and on what: never post that line yourself. Render again for every spawn, a retry's
 included: a brief from an earlier attempt carries the settings of that attempt.
 
 1. **Render by hand** (Bash tool), with every placeholder from the table below:

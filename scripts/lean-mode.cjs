@@ -197,6 +197,38 @@ function checkHeadroom(env, timeoutMs = 1500) {
   });
 }
 
+// What the conversation holds when a doh skill starts in it: the input side of its last response
+// (fresh, cached and newly cached tokens), read from the tail of the transcript. A run's
+// orchestrator reads all of it again on every turn: four sessions of one month ran a doh skill in
+// a conversation of 366-819k tokens and read 383M tokens of cache in the main thread alone
+// (2026-11-12..12-11). 0 when the transcript says nothing.
+const heavyContextTokens = 150000;
+const transcriptTailBytes = 512 * 1024;
+function contextTokens(transcriptPath) {
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return 0;
+  let fd = null;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const size = fs.fstatSync(fd).size;
+    const length = Math.min(size, transcriptTailBytes);
+    const buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, size - length);
+    const lines = buffer.toString('utf8').split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      // A sub-agent's turn is not this conversation's context.
+      if (!lines[i].includes('"usage"') || lines[i].includes('"isSidechain":true')) continue;
+      const count = (name) => Number((lines[i].match(new RegExp(`"${name}":(\\d+)`)) || [0, 0])[1]);
+      const held = count('input_tokens') + count('cache_read_input_tokens') + count('cache_creation_input_tokens');
+      if (held > 0) return held;
+    }
+    return 0;
+  } catch {
+    return 0;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
 async function activate({ input, env = process.env, now = Date.now(), timeoutMs = 1500 }) {
   const sid = input && input.session_id;
   if (!isSessionId(sid)) return null;
@@ -211,14 +243,22 @@ async function activate({ input, env = process.env, now = Date.now(), timeoutMs 
     return null;
   }
   sweep(dir, now);
-  if (String(env.DOH_LEAN_HEADROOM || '').toLowerCase() === 'off') return null;
-  const headroom = await checkHeadroom(env, timeoutMs);
-  if (headroom.active) return null;
-  return {
-    systemMessage: `doh lean mode: headroom is not active in this session (${headroom.reason}), so context is not compressed; caveman ultra still is. `
-      + 'To enable: `uv tool install --python 3.13 "headroom-ai[all]"`, then `headroom init -g claude`; the full setup, telemetry opt-out included, is in shared/README.md of the doh plugin. '
-      + 'To silence: set DOH_LEAN_HEADROOM=off.',
-  };
+  const notes = [];
+  const held = String(env.DOH_LEAN_CONTEXT || '').toLowerCase() === 'off' ? 0 : contextTokens(input && input.transcript_path);
+  if (held >= heavyContextTokens) {
+    notes.push(`doh: this conversation already holds about ${Math.round(held / 1000)}k tokens, and every turn of this run's orchestrator reads all of it again. `
+      + 'A doh run costs least in a fresh conversation: stop it now and start it again after /clear (or /compact) unless it needs what was said here. '
+      + 'To silence: set DOH_LEAN_CONTEXT=off.');
+  }
+  if (String(env.DOH_LEAN_HEADROOM || '').toLowerCase() !== 'off') {
+    const headroom = await checkHeadroom(env, timeoutMs);
+    if (!headroom.active) {
+      notes.push(`doh lean mode: headroom is not active in this session (${headroom.reason}), so context is not compressed; caveman ultra still is. `
+        + 'To enable: `uv tool install --python 3.13 "headroom-ai[all]"`, then `headroom init -g claude`; the full setup, telemetry opt-out included, is in shared/README.md of the doh plugin. '
+        + 'To silence: set DOH_LEAN_HEADROOM=off.');
+    }
+  }
+  return notes.length ? { systemMessage: notes.join('\n') } : null;
 }
 
 // The orchestrator reads the rules from its own SKILL.md, not from a hook: skill
@@ -297,6 +337,7 @@ async function main() {
 }
 
 module.exports = {
+  contextTokens, heavyContextTokens,
   parseArgs, readHookInput, isSessionId, stateDir, leanText, subagent, sweep, checkHeadroom, activate, syncSkills,
   SOURCE, MARK_START, MARK_END,
 };

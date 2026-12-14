@@ -54,7 +54,14 @@ the run of 2026-11-03. So:
   `PART_PENDING` → run it again. Never end your turn while background work runs.
   Waiting on two things at once - the self-review and the first gate pass (step 4) - give both:
   `--path="<a>" --path="<b>" --nonempty` returns as soon as either is ready, and you act on that
-  one while the other still runs.
+  one while the other still runs. Waiting on things you can only use together - the result files of
+  every group - add `--all`: the call returns when every path is ready, so you wake once, not once
+  a file. A background command with no file of its own is waited for by its output:
+  `--path="<output file>" --contains="<text its last line holds>"`. Never write a wait loop or a
+  wait script of your own: a month's agents wrote 143, each a turn and a shell rule to trip on.
+- A turn that only waits still reads this whole conversation: 882 such turns of a month's runs read
+  140M tokens. Do everything that does not need the result BEFORE you wait, in the same message
+  that starts the work, and never wait for one thing when two are running.
 - No other call of yours blocks for three minutes either: no `sleep`, no foreground build.
 
 ## The worktree's tools - what costs a run its time
@@ -67,9 +74,23 @@ the run of 2026-11-03. So:
   (`git diff | grep x`) is allowed.
 - **Bash and Node only.** No `python` (not installed). A script longer than one line goes to a
   file (Write, `{{REPORT}}.script.cjs`) run with `node`: an inline `node -e` with quotes breaks.
-- **Tests run through the gate.** Never call `jest` with a list of spec files: past ~8 000
-  characters Windows refuses the command line ("The command line is too long"). Run
-  `checks.cjs --only=test` (step 5); for one spec while you work, give jest that ONE path.
+- **Tests run through the gate.** Never call `jest`, `npx jest` or `ng test` yourself: a linked
+  `node_modules` has no `npx jest`, plain jest lacks the project's setup, and past ~8 000 characters
+  Windows refuses the command line ("The command line is too long"). Run `checks.cjs --only=test`
+  (step 5); for one spec or a few while you work, `checks.cjs --specs=<spec>[,<spec>…]` (step 5).
+  390 hand-written jest calls of a month's runs took 213 minutes, most of them to find the flags.
+- **Where the worktree stands is one call:**
+  `node "{{SKILL_DIR}}/scripts/worktree-state.cjs" --root="{{ROOT}}" --base=origin/{{BASE}}` prints its
+  branch, commit, the commits past the base and what is staged, changed and untracked, as one line
+  of JSON - never `git status`, `git log` and `git diff --stat` one after another (240 such
+  triples in a month's runs).
+- **One message, many calls.** Reads, Greps and `git -C` calls that do not depend on each other go
+  in ONE message, and so do the Edits of one file: three of four turns of a month's fix agents held
+  a single call, and every turn reads this whole conversation again.
+- **Your conversation is the cost.** Past ~60 turns each further turn reads 150k tokens or more: the
+  heaviest fix agents of a month ran 105-239 turns at 250-490k. Work that fits a group goes to a
+  worker (step 2); what a script already wrote to a file you read from the file, once, by the range
+  you need - never print it through the shell as well.
 - **`node_modules` is not yours.** It is a link to the main checkout's (`dependencies.linked`).
   Never run `npm ci`, `npm install` or `yarn` here (a hook refuses them), never delete, `rmdir` or rename
   `node_modules`: an install through the link empties the main checkout's packages for every
@@ -160,6 +181,17 @@ skipped, and "there were a lot of them" is not a verdict.
   the concrete one: it would break functionality that currently works; it contradicts what the pull
   request is for (its title and description); or its subject lives outside this repository. "Risky",
   "large", "I disagree", "the code reads better as it is" are NOT grounds — when in doubt, fix it.
+{{#if SAFE_ONLY=yes}}
+- **Safe fixes only (`--safe-only`).** The user asked for the fixes that cannot change what the code
+  does. An item is `fixed` only when its fix is local and behaviour-neutral: a rename, a type, an
+  import, dead code, formatting, a translation key, a test's wording or structure, a comment, an
+  accessibility or `data-test` attribute. An item whose fix moves or merges code between files,
+  extracts a shared util, component, service or store, changes a public signature, a selector, a
+  route, a request, a condition or what the user sees is NOT applied: verdict `rejected`, ground
+  `safe-only: <what the fix would restructure or change>`. The run's summary lists those for the
+  user to decide - three times in one month the user struck them from the list by hand
+  (2026-12-01, 12-08, 12-11). When in doubt whether a fix is neutral, it is not.
+{{/if}}
 - **answered** — never a request in the first place: praise, a question, "LGTM", a status note, a
   discussion that ended in "never mind", or a comment already satisfied by the code as it stands.
   A `conversation[]` entry with `isBot: true` is CI noise and is `answered` by default — unless it
@@ -442,7 +474,7 @@ reading output: a `passed` step has nothing for you to read, and no output ever 
   green gate (see above): go to step 6. With `noTests` set it is your `green-no-tests` (the bullet
   above: say so). A `partial` of a `--tests=near` pass → run the last pass.
 {{/if}}
-- `gate: "red"` — for each `failed` step, read its `errorsPath` with the Read tool and repair the CAUSE.
+- `gate: "red"` — for each `failed` step, start from its `errorsHead` (the first failures, in the JSON you already have); Read its `errorsPath` only when the head ends with `… (the rest: errorsPath)` and you need more, and repair the CAUSE.
   That file is the failure lines alone, cut out of the output by the script: the failing tests, the
   compiler and lint errors with their locations, the summary count. Never Read `logPath` — it is the
   whole output, kept for the user. When the excerpt names a failure but not its cause, Grep `logPath`
@@ -600,7 +632,9 @@ screenshots and the cleanup.
 7. Write the full result object (below, "The result file") with the Write tool to
    `{{REPORT}}.result.json`. The orchestrator's scripts read everything from it - the threads to
    close, every verdict against `{{COMMENTS}}` (verify-fix.cjs: an item with no verdict there is
-   reported to the user as a comment this run left unhandled), the summary it prints.
+   reported to the user as a comment this run left unhandled), the summary it prints. The Write
+   tool stores the text as you give it: never read the file back or parse it with `node -e` to
+   check it - the orchestrator's script names a fault if there is one.
 
 ## Rules
 

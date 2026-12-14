@@ -65,9 +65,14 @@ const runtimeReasons = [unverifiedReasons[0], unverifiedReasons[2]];
 const reUnverifiedOpen = render.reUnverifiedOpen;
 const unverifiedMinFiles = bundle.unverifiedMinFiles;
 // An OK whose lines cover this share of a file at least this long cites the file, not the
-// place its verdict was read from.
+// place its verdict was read from. Below fifty lines half of a file IS the subject of a rule
+// about its one function, guard or interface: about 60 of a month's 430 refusals were such
+// files of 21-44 lines, each costing the walker three turns (2026-11-12..12-11).
 const wholeFileShare = 0.5;
-const wholeFileMinLines = 20;
+const wholeFileMinLines = 50;
+// A range of items under one OK is split into a line per item, with the same evidence, when
+// that evidence is this narrow: at most this many lines per item (and never fewer than three).
+const sharedOkLinesPerItem = 2;
 const maxListed = 40;
 // Parts written closer together than this came from one response - allowed within one batch.
 const partGapMs = 2000;
@@ -502,7 +507,14 @@ function checkTickLine(line, gates, count, finder = null, ctx = {}) {
     const inner = handoff.size
       ? whole.replace(new RegExp(reAddress.source, 'gi'), (address) => (handoff.has(address.toLowerCase()) ? ' ' : address)).trim()
       : whole;
-    const deferred = inner.match(reAddress);
+    // An address after the lines of this file is a remark, as long as nothing of this part
+    // breaks the item it names: "(L12; wymaganie testu opisuje unit-tests#27)". An OK that
+    // leans on a broken item, or has nothing but the address, is still deferred.
+    const named = inner.match(reAddress);
+    const lead = leadingList(after);
+    const remark = named && ctx.violated && !ctx.violated.has(named[0].toLowerCase())
+      && !reAddress.test(lead) && citedSpans(lead).length > 0;
+    const deferred = remark ? null : named;
     const absent = isAbsence(inner);
     const numbered = /(^|[^\p{L}\p{N}])L?\d+/u.test(inner);
     const elsewhere = inner && !deferred ? fileNamedIn(inner) : null;
@@ -526,7 +538,6 @@ function checkTickLine(line, gates, count, finder = null, ctx = {}) {
         : `${at}: dowód OK "(${whole})" nie wskazuje linii tego pliku, istniejącego pliku ani "${noOccurrence}".`);
     } else if (!elsewhere && count) {
       // The lines are read from the opening list when it has any: what follows a `;` is a note.
-      const lead = leadingList(after);
       const spans = citedSpans(citedSpans(lead).length ? lead : inner);
       const beyond = [...new Set(spans.flat().filter((k) => k > count))];
       const covered = new Set();
@@ -718,9 +729,19 @@ function checkFilePart(context, target, number, digits, scan, report, options) {
   const wordsById = new Map();
   const firstLine = new Map();
   const doubled = new Map();
+  // The items this part reports as broken: by a NARUSZENIE line, or in a finding's Reguła.
+  const violated = new Set();
+  for (const line of scan.lines) {
+    const verdict = verdictOfLine(line);
+    if (verdict && verdict.word === 'NARUSZENIE') for (const k of line.numbers || []) violated.add(`${line.id}#${k}`.toLowerCase());
+  }
+  for (const finding of ownFindings) {
+    for (const tag of finding.tags || []) if (tag.address) violated.add(`${tag.address.id}#${tag.address.n}`.toLowerCase());
+  }
   for (const line of scan.lines) {
     const handoffOf = [...new Set((line.numbers || []).flatMap((k) => handoff[`${line.id}#${k}`] || []))];
     problems.push(...checkTickLine(line, gates, count, finder, {
+      violated,
       handoff: new Set(handoffOf.map((address) => address.toLowerCase())), handoffOf, perFile: perFileIds.has(line.id),
       beyondHint: (highest) => beyondHint(target, number, highest, options.lineCount),
       selfPath: file.path,
@@ -1089,7 +1110,7 @@ function checkPart(context, target, partPath, text, options = {}) {
     const withFindings = [];
     for (let k = 1; k <= n + 1; k++) if (hasFinding(opts.readPart(k))) withFindings.push(`part${pad(k, digits)}`);
     if (withFindings.length) {
-      problems.push(`"${render.emptyBodies[0]}" przy znaleziskach w ${withFindings.slice(0, 5).join(', ')}${withFindings.length > 5 ? ', …' : ''} - ta linia zamyka tylko cel, w którym nic nie znaleziono.`);
+      problems.push(`"${render.emptyBodies[0]}" przy znaleziskach w ${withFindings.slice(0, 5).join(', ')}${withFindings.length > 5 ? ', …' : ''} - ta linia zamyka tylko cel, w którym nic nie znaleziono. Nie zapisuj tej części ani żadnej innej w jej miejsce: cel jest kompletny.`);
     }
   }
   return problems;
@@ -2312,7 +2333,7 @@ function foldDeferrals(text) {
     if (!other) continue;
     const finding = owner.get(other.toLowerCase());
     if (!new RegExp(`(^|[^\\w-])${address.replace(/[-#]/g, '\\$&')}(?![\\d])`, 'i').test(lines[finding.regula])) {
-      lines[finding.regula] = `${lines[finding.regula].replace(/\s+$/, '')}, ${address}`;
+      lines[finding.regula] = `${lines[finding.regula].replace(/\s+$/, '')}; ${address}`;
     }
     lines[i] = `${indent}[x] ${address} ta sama wada co ${other} — NARUSZENIE (${finding.linia})`;
     fixes.push(`${address}: OK odsyłające do ${other} zamienione na NARUSZENIE, adres dopisany do pola Reguła tego znaleziska`);
@@ -2366,10 +2387,78 @@ function bindViolations(text) {
     if (named.size === 0) continue;
     const on = usable.filter((finding) => [...named].some((n) => finding.linia.has(n)));
     if (on.length !== 1) continue;
-    lines[on[0].regula] = `${lines[on[0].regula].replace(/\s+$/, '')}, ${address}`;
+    lines[on[0].regula] = `${lines[on[0].regula].replace(/\s+$/, '')}; ${address}`;
     fixes.push(`${address}: NARUSZENIE na liniach jednego znaleziska - adres dopisany do jego pola Reguła`);
   }
   return { text: lines.join('\n'), fixes };
+}
+
+// One OK on a range of items, with lines or a file as its evidence, is refused: an item whose
+// subject the file holds has a line of its own. When the evidence is narrow - a field, a call, a
+// short block - the walker read one place for all of them, and the line is written out once per
+// item with that evidence, which is what the refusal made it do by hand: about 55 of a month's
+// 430 refusals (2026-11-12..12-11). Wide evidence, an absence and a NARUSZENIE stay as written.
+function splitSharedOk(text) {
+  const fixes = [];
+  let inBlock = false;
+  const out = [];
+  for (const line of String(text).split('\n')) {
+    if (render.reChecklistOpen.test(line.trim())) inBlock = true;
+    else if (inBlock && line.includes('-->')) inBlock = false;
+    const m = inBlock ? line.match(/^(\s*)\[(?:x|X)\]\s+([a-z0-9][a-z0-9-]*)#([\d,#\s-]*\d)([^\n]*?[—–-]\s*OK\s*)(\(.*\))\s*$/i) : null;
+    const numbers = m ? render.expandItemSpec(m[3].replace(/\s+/g, '')) : null;
+    if (!m || !numbers || numbers.length < 2) {
+      out.push(line);
+      continue;
+    }
+    const evidence = m[5];
+    const inner = evidence.slice(1, -1).trim();
+    const lead = leadingList(evidence);
+    const covered = new Set();
+    for (const [from, to] of citedSpans(lead)) for (let k = from; k <= to && k - from < 5000; k++) covered.add(k);
+    const narrow = covered.size > 0 && covered.size <= Math.max(3, numbers.length * sharedOkLinesPerItem);
+    if (!inner || isAbsence(inner) || reAddress.test(inner) || !narrow) {
+      out.push(line);
+      continue;
+    }
+    for (const k of numbers) out.push(`${m[1]}[x] ${m[2]}#${k}${m[4]}${evidence}`);
+    fixes.push(`${m[2]}#${m[3]}: jedno OK na ${numbers.length} pozycji rozpisane na ${numbers.length} linii z tym samym dowodem ${evidence} - popraw linię pozycji, której te linie nie rozstrzygają`);
+  }
+  return { text: out.join('\n'), fixes };
+}
+
+// A line of the block for an item the file's plan does not name is dropped - the script closed
+// that item, or it belongs to another kind of file - and so is the number of such an item in a
+// range. A NARUSZENIE stays for the check: an item outside the plan that the walker saw broken
+// is a question about the plan, not a line to lose.
+function dropUnplanned(context, target, partPath, text) {
+  const m = path.basename(partPath).match(rePartName);
+  const file = (target.files || [])[(m ? Number(m[2]) : 0) - 1];
+  const plan = file ? planItems(context, file) : null;
+  if (!plan) return { text, fixes: [] };
+  const fixes = [];
+  let inBlock = false;
+  const out = [];
+  for (const line of String(text).split('\n')) {
+    if (render.reChecklistOpen.test(line.trim())) inBlock = true;
+    else if (inBlock && line.includes('-->')) inBlock = false;
+    const item = inBlock ? line.match(/^\s*\[(?: |x|X)\]\s+([a-z0-9][a-z0-9-]*)#([\d,#\s-]*\d)/i) : null;
+    const numbers = item ? render.expandItemSpec(item[2].replace(/\s+/g, '')) : null;
+    if (!item || !numbers || !numbers.length || /[—–-]\s*NARUSZENIE/.test(line)) {
+      out.push(line);
+      continue;
+    }
+    const id = item[1];
+    const kept = numbers.filter((k) => plan.has(`${id}#${k}`));
+    if (kept.length === numbers.length) {
+      out.push(line);
+      continue;
+    }
+    const gone = numbers.filter((k) => !kept.includes(k)).map((k) => `${id}#${k}`);
+    fixes.push(`${compact(gone)}: pozycje spoza planu pliku usunięte z bloku`);
+    if (kept.length) out.push(withNumbers(line, id, kept));
+  }
+  return { text: out.join('\n'), fixes };
 }
 
 // FIXED IDENTIFIERS: the sources a finding no checklist item covers names in its `**Reguła:**`
@@ -2478,7 +2567,10 @@ function hookResult(input) {
   let fixes = [];
   if (tool === 'Write') {
     ({ text, fixes } = normalizePart(String(args.content === undefined || args.content === null ? '' : args.content)));
-    const filled = fillPart(found.context, found.target, file, text, readFacts(found.target));
+    const planned = dropUnplanned(found.context, found.target, file, text);
+    const split = splitSharedOk(planned.text);
+    fixes = [...fixes, ...planned.fixes, ...split.fixes];
+    const filled = fillPart(found.context, found.target, file, split.text, readFacts(found.target));
     const folded = foldDeferrals(filled.text);
     const bound = bindViolations(folded.text);
     const sourced = normalizeRuleSources(bound.text);
@@ -3072,7 +3164,7 @@ function foldWarnings(warnings) {
 }
 
 module.exports = {
-  foldWarnings, foldExplanations, foldDeferrals, bindViolations, sedAsRead, markRepeats, normalizeRuleSources, ruleSources, renderArgsOf, withDraftLines, findingBlocks, foldFindings, assembleAll, runSummary, summaryStart, summaryEnd, assemblyOutputName,
+  foldWarnings, foldExplanations, foldDeferrals, bindViolations, splitSharedOk, dropUnplanned, sedAsRead, markRepeats, normalizeRuleSources, ruleSources, renderArgsOf, withDraftLines, findingBlocks, foldFindings, assembleAll, runSummary, summaryStart, summaryEnd, assemblyOutputName,
   checkPart, checkAssembly, findContextFor, hookResult, normalizePart, fillPart, checkQuestions, windowOf, scanPart, planItems, compact,
   rewriteCoverage, rewriteSeverities, coverageLine, draftPathOf, shellReviewRead, shellOtherRevision, shellWalkerOnly, beyondHint, pathFinder, gapsOf, gapsReplies, shellWrites, expandWord,
   promoteDraft, promoteLater, reportedState, readFacts, sameBatch, formatProblems, rePartName, noSpecConflicts,

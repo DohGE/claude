@@ -37,6 +37,9 @@ The pass works from `target.crossBundlePath` (a FIXED IDENTIFIER, like every key
 - the jscpd candidates and the part's template (`## Zapis części`);
 - two lists the hook fills in as the bundle is read: `## Już zgłoszone w częściach plików` (what the file parts already report, by address and lines) and `## Otwarte w 3+ plikach (blok unverified)` (the addresses this part's block answers). When it did not, the bundle says so, and you read both off the file parts yourself.
 
+Read the bundle ONCE: what it says stays in this conversation, and a second Read of it adds its whole text to every turn after (67 passes of one month read theirs 167 times).
+A file part is never read whole for this pass: the bundle's two lists already hold what the parts report, and where a question needs a finding's own words, Grep the part for its header (`output_mode: "content"`, a few lines of `-A`) - 168 whole parts read by a month's passes came to 3.7M characters, and 23 of 74 passes went past 150k tokens.
+
 A cross-file fact is a lead, like a per-file `WSKAZÓWKA`: open the places it names, and report what the questions below find there.
 
 **One round of lookups.**

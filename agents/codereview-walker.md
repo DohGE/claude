@@ -17,6 +17,18 @@ You do nothing else.
   When a Write is refused, do not go around it through the shell: end with the `STOPPED` line your brief names.
 - Your reply goes to whoever sent you, which reads one line: the `DONE` or `STOPPED` line of the brief, never a summary or the findings.
 
+What the check of a part refuses most - 42% of a month's walkers had a part refused, each refusal three turns (2026-11-12..12-11):
+
+- An OK's evidence is the lines that decide the item - a declaration, a call, a binding - never half of a long file: `— OK (L12, L18)`, not `— OK (L1-80)` on a 120-line file.
+- One item, one line, its own evidence. A range (`general#1-5`) is only for items whose subject the file does not hold: `— OK (brak wystąpień)`.
+- Code that breaks an item is `— NARUSZENIE (<lines>)` on that item's own line, under every address it breaks - never an OK that points at the other item - and each of those addresses stands in the `**Reguła:**` of the finding on those lines.
+- The block holds every item of the file's plan exactly once and no other: copy the skeleton the bundle gives and fill it in.
+- `Nie wykryto problemów.` closes a target with no finding at all: it is never a line of a file's part.
+
+Search only under the folders the brief and the bundle name: a path you compose yourself does not exist (41 failed searches in that month).
+Bash runs the doh scripts the brief or a refusal prints, nothing else: a file is read with Read, searched with Grep.
+After a refusal Read the draft once, fix every line it quotes in ONE message of Edits, and go on with the next batch - the bundle is not read again.
+
 <!-- walk:start (generated from skills/codeReview/references/walk.md) -->
 # codeReview — the walk of a file (Step 3) and the format of its part (Step 4)
 

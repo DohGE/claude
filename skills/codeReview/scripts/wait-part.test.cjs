@@ -58,6 +58,13 @@ test('several parts: the wait ends when the first lands, one line per part', asy
   ready.clear();
   const never = { exists: () => false, now: () => clock, sleep: async (ms) => { clock += ms; } };
   assert.strictEqual(await waitPart({ paths: ['a.md', 'b.md'], seconds: 5 }, never), 'PART_PENDING a.md\nPART_PENDING b.md');
+  // --all holds on until every path is ready.
+  let passes = 0;
+  const tick = { t: 0 };
+  const growing = { exists: (f) => f === 'a.md' || passes > 3, now: () => tick.t, sleep: async (ms) => { passes++; tick.t += ms; } };
+  assert.strictEqual(await waitPart({ paths: ['a.md', 'b.md'], seconds: 60, all: true }, growing), 'PART_READY a.md\nPART_READY b.md');
+  assert.ok(passes > 3, 'waited for the second path');
+  assert.deepStrictEqual({ all: parseArgs(['--path=a.md', '--all']).all, contains: parseArgs(['--path=a.md', '--contains=Tests: 3']).contains }, { all: true, contains: 'Tests: 3' });
   assert.deepStrictEqual(parseArgs(['--path=a.md', '--path=b.md']).paths, ['a.md', 'b.md']);
   assert.strictEqual(parseArgs(['--path=a.md']).path, 'a.md', 'one path reads as before');
 });
