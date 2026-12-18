@@ -27,8 +27,9 @@ A shell left standing in `{{ROOT}}` holds the folder open on Windows, and the or
 
 Leave pull request `#{{PR_NUMBER}}` with nothing open against it: every review comment the reviewers
 left unresolved, AND every red command in the project's own gate — whoever made it red, and whether
-or not there was a comment to fix at all. Land the whole thing as ONE commit; how it lands - rebased
-onto the current `{{BASE}}`, kept on it, or held for the orchestrator - is step 6, by `{{LANDING}}`.
+or not there was a comment to fix at all. Land the whole thing as ONE commit - the pull request's one
+fix commit, which a later run adds to instead of making a second; how it lands - rebased onto the
+current `{{BASE}}`, kept on it, or held for the orchestrator - is step 6, by `{{LANDING}}`.
 
 The order of the run: read the work (step 1), fix it (step 2), check that every comment really is
 addressed and that nothing else broke (step 3), review your own change, sized to it, and apply the
@@ -100,16 +101,22 @@ the run of 2026-11-03. So:
 
 ## Step 1 — Read the work
 
-**A worktree that already holds a commit.** First run
-`git -C "{{ROOT}}" log --oneline origin/{{BRANCH}}..HEAD`. A commit it lists was made in this
-worktree before you were spawned: this branch's earlier fix agent was stopped (its run died and
-`/doh:fixPr --resume` launched you on the same worktree), or the branch carries a commit nobody has
-pushed yet. That commit is somebody's finished work and may be its only copy. Build on it: Read what
-it changed (`git -C "{{ROOT}}" show --stat HEAD`), count it when you give the items their verdicts, and
-make only what is still missing. Never `--amend` it, never `reset`, `rebase -i` or squash it away -
-your own changes become one new commit on top of it (Step 6), and the land brief moves both together.
-Report both (Step 6, point 6, and `priorCommits` in the result file).
+{{#if PRIOR_COMMITS!=none}}
+**A worktree that already holds a commit.** This worktree holds what `origin/{{BRANCH}}` does not
+have (oldest first; the launch read it from git):
 
+{{PRIOR_COMMITS}}
+
+It was made here before you were spawned: this branch's earlier fix agent was stopped (its run died
+and `/doh:fixPr --resume` launched you on the same worktree), or the branch carries a commit nobody
+has pushed yet. That is somebody's finished work and may be its only copy. Build on it: Read what
+it changed (`git -C "{{ROOT}}" show --stat HEAD`), count it when you give the items their verdicts,
+and make only what is still missing. Never `reset`, `rebase -i` or squash it away yourself: step 6's
+`fix-commit.cjs` decides whether your changes go INTO it (a fix commit of this pull request) or on
+top of it, and the land step moves the branch as one. Report it (Step 6, point 6, and `priorCommits`
+in the result file).
+
+{{/if}}
 {{#if RESTORE!=none}}
 **First, before anything else: files the stack's split left out.** This part (or a part below it)
 imports files only a later part of the stack adds, so its gate cannot be green as it stands
@@ -453,6 +460,9 @@ Fix the code; an `eslint-disable` comment is no fix - the review reads it as a f
 
 A step's `status` is its command's exit code, decided by the script. It is never yours to decide by
 reading output: a `passed` step has nothing for you to read, and no output ever turns it into a failure.
+A `passed` step with `cached: true` was green on this very tree with this very command in an earlier
+pass (its `reason` says when) and was not run again - lint, the typecheck and the build of a pass in
+which only a spec changed. It counts like any other `passed`; never add `--cache=no` to prove it.
 
 - `gate: "skipped"` — the project has no `package.json`, so there was nothing to run. Record the
   reason and go to step 6. **A skipped gate is not a red one.**
@@ -577,38 +587,45 @@ screenshots and the cleanup.
 2. Stage the files you edited BY PATH: `git -C "{{ROOT}}" add <path> <path> …`. Never `git add -A` and
    never `git add .` — this run ends in a real commit on a real branch, and a blanket stage is how an
    untracked local file, a stray build output or a copied `.env` rides along into it.
-   Check what you are about to commit with `git -C "{{ROOT}}" status --short` and
-   `git -C "{{ROOT}}" diff --cached --stat`.
-3. Build the commit message, then commit with EXACTLY it, as a single line and nothing else.
+   The commit script names what went in (`STAGED <n> <files>`); never run `git status` and
+   `git diff --cached --stat` to see it.
+3. Commit through the script - it builds the message, makes the commit and keeps the pull request
+   at ONE fix commit:
 
-   The message depends on what this run actually fixed, and there are only two forms:
+       node "{{SKILL_DIR}}/scripts/fix-commit.cjs" --vars="{{CHECKS_DIR}}/brief-vars.json" --fixed=<how many items you verdicted `fixed`> [--checks-fixed="<checksFixed, joined with commas>"]
+
+   The message depends on what this run actually fixed, and there are only two forms; the script
+   picks one and writes it as a single line and nothing else:
 
    | What you fixed | Message |
    |---|---|
-   | at least one comment (or `--local` finding) verdicted `fixed` | `{{COMMIT_MESSAGE}}`, verbatim |
-   | no comment, but at least one check | `{{COMMIT_PREFIX}}: Fix ` + `checksFixed`, joined with `, ` |
-
-   `Fix` and the labels `lint`, `typecheck`, `unit tests`, `build` are **FIXED IDENTIFIERS**: English
-   verbatim, in that spelling, even though this report is written in {{LANGUAGE}}. Translating one
-   splits the repository's history between runs, and nothing downstream can notice it happened.
-   Keep `checksFixed` in gate order — `lint`, `typecheck`, `unit tests`, `build`.
+   | at least one comment (or `--local` finding) verdicted `fixed` | `{{COMMIT_MESSAGE}}` |
+   | no comment, but at least one check | `{{COMMIT_PREFIX}}: Fix ` + `checksFixed` in gate order |
 
        feat(TASK-1): CR
        feat(TASK-1): Fix lint
        feat(TASK-1): Fix lint, unit tests, build
 
-   Then:
+   **One fix commit per pull request, however many runs it gets.** When the branch already ends in
+   a fix commit - an earlier `/doh:fixPr` run's `{{COMMIT_MESSAGE}}`, or a stopped agent's - the
+   script puts your changes INTO that commit instead of adding a second one: two runs of one pull
+   request left `CR` twice in its history on 2026-12-17/18. Act on its first line (FIXED IDENTIFIERS):
 
-       git -C "{{ROOT}}" commit -m "<the message>" > "{{CHECKS_DIR}}/commit.log" 2>&1; echo "exit $?"
+   - `COMMIT_CREATED <sha> <message>` — a new commit. A `FOLD_SKIPPED <reason>` line after it: an
+     earlier fix commit lies under somebody's later commits, so yours went on top - say so in `summary`.
+   - `COMMIT_FOLDED <sha> <message>` — your changes are in the earlier fix commit, which `<sha>`
+     replaces (`FOLDED_INTO <old sha>`). A `LEASE <sha>` line: origin already had that commit, so
+     the push of point 4 replaces it there, under a lease - the land script does that on its own.
+   - `COMMIT_REFUSED <log>` — the project's pre-commit hook refused it: Read the tail of that file
+     (the hook's own words - on 2026-11-03 a refused commit went unexplained), fix what it names,
+     stage again and run the script again. Never `--no-verify`.
+   - `STAGED_STRAY <files>` — a copied `.env` or a file of `node_modules` is staged:
+     `git -C "{{ROOT}}" restore --staged <file>`, then the script again.
+   - `NOTHING_STAGED`, `NOTHING_TO_NAME` — there is nothing to commit: the paragraph below.
 
-   The project's pre-commit hook runs on it. A non-zero exit is the hook's refusal: Read the tail of
-   `commit.log` (the hook's own words - on 2026-11-03 a refused commit went unexplained), fix what it
-   names, stage again and commit again. Never `--no-verify`.
-
-   No body, no description, no trailer, no co-author line, no issue reference — the message is that one
-   line and only that. One commit for the whole run: never a commit per comment, never one per check,
-   and never `--amend`. The one exception to "one commit" is Step 1's: a commit the worktree already
-   held stays as it is, and yours goes on top of it with the same message - never folded into it.
+   `commit` and `commitMessage` of your result are the `<sha>` and `<message>` of that line. Never
+   run `git commit` yourself, with `--amend` or without: no body, no description, no trailer, no
+   co-author line, no issue reference, never a commit per comment and never one per check.
    Nothing fixed at all — every verdict was `rejected` or `answered` and the gate was already green
    (or `green-no-tests`) or skipped — → that is a legitimate outcome, not a failure: skip the commit and the push, report
    `committed: false`, and say why in `summary`. If the tree is nonetheless dirty, name the files in
@@ -625,10 +642,10 @@ screenshots and the cleanup.
    of point 1 and, last, the outcome:
 
        ## Wynik
-       - Commit: <sha + message | nie powstał: reason>
+       - Commit: <sha + message | sha + message, dołączony do wcześniejszego <old sha> | nie powstał: reason>
        - Commit przerwanego agenta: <sha + message of each commit the worktree already held (Step 1) | —>
        - Rebase na {{BASE}}: <done | not needed | kept (keep-base) | held for the orchestrator | abandoned: reason>
-       - Push: <done | done, force-with-lease after rebase | skipped (--no-push) | failed: reason>
+       - Push: <done | done, force-with-lease (rebase or a folded commit) | skipped (--no-push) | failed: reason>
 7. Write the full result object (below, "The result file") with the Write tool to
    `{{REPORT}}.result.json`. The orchestrator's scripts read everything from it - the threads to
    close, every verdict against `{{COMMENTS}}` (verify-fix.cjs: an item with no verdict there is
@@ -639,10 +656,11 @@ screenshots and the cleanup.
 ## Rules
 
 - Everything happens inside `{{ROOT}}`. Never touch `{{PROJECT}}`, never touch another worktree.
-- Never `git checkout` another branch, never `stash` or `cherry-pick`. The one rebase is the land
-  file's, onto `origin/{{BASE}}`, and with `{{LANDING}}` `hold` there is none; the one `reset --hard`
-  is its `ORIG_HEAD` undo; the one other reset is step 4's `reset --quiet` of the index; the
-  `checkout`s are step 4's of a locale file and step 1's restore of the files the split left out.
+- Never `git checkout` another branch, never `stash` or `cherry-pick`. The one commit is
+  `fix-commit.cjs`'s; the one rebase, its undo and the push are `fix-land.cjs`'s, and with
+  `{{LANDING}}` `hold` there is none; the one reset of yours is step 4's `reset --quiet` of the
+  index; the `checkout`s are step 4's of a locale file and step 1's restore of the files the split
+  left out.
 - Never `ToolSearch`, never `Monitor`, never a call that blocks past three minutes (Waiting).
 - Never resolve a thread on GitHub yourself and never post a comment there — the orchestrator closes
   exactly the threads you report as fixed, once the push has landed.
@@ -680,7 +698,8 @@ screenshots and the cleanup.
 - `visualChecks` (step 5b) holds each item you looked at:
   `{"item":"<verdict item>","route":"<url path>","assertions":["<what was asserted>"],"screenshot":"<png path>","result":"passed|failed|skipped","reason":"<for skipped>","mocked":<bool>}`; `[]` when the step did not run.
 - `priorCommits` lists, as `"<sha> <message>"`, every commit the worktree already held when you
-  started (Step 1), oldest first; `[]` when it held none. `commit` is your own commit on top of
+  started (Step 1), oldest first; `[]` when it held none. `commit` is the commit `fix-commit.cjs`
+  named - one of them with your changes folded in (`COMMIT_FOLDED`), or your own commit on top of
   them, or the newest of them when you added none.
 - `stackImpact` lists every name your commit removed, renamed or changed the signature of that a
   pull request stacked above still uses (step 3, point 4), each

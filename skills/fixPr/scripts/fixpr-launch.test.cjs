@@ -144,3 +144,70 @@ test('--safe-only is yes or no, defaults to no, and is one of the placeholders t
   assert.throws(() => launcher.parseArgs(['--run=r.json', '--branch=a', '--safe-only=maybe']), /--safe-only takes yes or no/);
   assert.ok(launcher.briefNames.includes('SAFE_ONLY'));
 });
+
+// A stack of seven cost seven background calls and seven notification turns for launches that
+// link node_modules and end in seconds (2026-12).
+test('--all starts every target\'s launch side by side and answers in targets order; a slow one stays pending for --collect', async (t) => {
+  const { file, run } = runFile(t);
+  const spawned = [];
+  const answers = { 'part-1': null, 'part-2': { branch: 'part-2', worktree: '/wt-2', promptPath: '/p2.md', warnings: [], errors: [] } };
+  const spawnImpl = (cmd, args, options) => {
+    const branch = args.find((a) => a.startsWith('--branch=')).slice(9);
+    spawned.push({ branch, args });
+    if (answers[branch]) fs.writeSync(options.stdio[1], `${JSON.stringify(answers[branch])}\n`);
+    return { pid: branch === 'part-1' ? 4242 : 4343, unref() {} };
+  };
+  const options = { ...launch.parseArgs([`--run=${file}`, '--all=yes', '--language=Polish', '--push=no']), wait: 0 };
+  const lines = await launch.launchAll(options, { spawnImpl, alive: (pid) => pid === 4242 });
+  assert.deepStrictEqual(spawned.map((s) => s.branch), ['part-1', 'part-2']);
+  assert.ok(spawned[0].args.includes('--language=Polish') && spawned[0].args.includes('--push=no'));
+  const pending = path.join(run.targets[0].checksDir, 'launch.json');
+  assert.deepStrictEqual(lines, [`LAUNCH_PENDING part-1 ${pending}`, `LAUNCHED ${JSON.stringify(answers['part-2'])}`]);
+  // The install ended: --collect reads the answer, and starts nothing.
+  fs.writeFileSync(pending, `${JSON.stringify({ branch: 'part-1', worktree: '/wt-1', warnings: ['node_modules was installed, not linked'], errors: [] })}\n`);
+  const collected = await launch.launchAll({ ...launch.parseArgs([`--run=${file}`, '--collect=yes']), wait: 0 }, { spawnImpl: () => { throw new Error('collect starts nothing'); }, alive: () => false });
+  assert.match(collected[0], /^LAUNCHED \{"branch":"part-1"/);
+  assert.match(collected[1], /^LAUNCHED \{"branch":"part-2"/);
+});
+
+test('a launch that died without an answer is an error of its target, not a wait without end', async (t) => {
+  const { file, run } = runFile(t);
+  const lines = await launch.launchAll({ ...launch.parseArgs([`--run=${file}`, '--all=yes']), wait: 0 }, { spawnImpl: () => ({ pid: 5151, unref() {} }), alive: () => false });
+  const answer = JSON.parse(lines[0].replace(/^LAUNCHED /, ''));
+  assert.strictEqual(answer.branch, 'part-1');
+  assert.match(answer.errors[0], /ended without an answer - see .*launch\.log/);
+  assert.ok(fs.existsSync(path.join(run.targets[0].checksDir, 'launch.log')));
+  assert.throws(() => launch.parseArgs(['--run=r.json']), /--run and --branch are required/);
+  assert.strictEqual(launch.parseArgs(['--run=r.json', '--collect=yes', '--wait=900']).wait, 170, 'never past the tool\'s foreground limit');
+});
+
+// 2026-11-16: an agent installed Playwright in the middle of its run; the orchestrator was then
+// told to start the install itself, once, on the first `visual` answer.
+test('the first launch of a run with a visual target starts the Playwright setup, once', (t) => {
+  const { dir, file } = runFile(t);
+  const started = [];
+  const visualSetup = (runPath) => launch.startVisualSetup(runPath, { spawnImpl: (cmd, args) => { started.push(path.basename(args[0])); return { unref() {} }; } });
+  const run = () => ({ worktree: path.join(dir, 'wt'), installed: true, visual: { command: 'npx ng serve', url: 'http://localhost:{port}' }, warnings: [], errors: [] });
+  const first = launch.launch({ run: file, branch: 'part-1' }, { run, visualSetup });
+  const second = launch.launch({ run: file, branch: 'part-2' }, { run, visualSetup });
+  assert.deepStrictEqual(started, ['ensure-playwright.cjs']);
+  assert.strictEqual(first.visualSetup, path.join(dir, 'ensure-playwright.log'));
+  assert.strictEqual(second.visualSetup, undefined);
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).visualSetup.at);
+});
+
+// Step 1 of the brief had every agent run `git log origin/<branch>..HEAD` to learn whether a
+// stopped agent left a commit; the launch knows.
+test('the commits a worktree already holds reach the brief, and only then its section', (t) => {
+  const { dir, file } = runFile(t);
+  const run = () => ({ worktree: path.join(dir, 'wt'), installed: true, warnings: [], errors: [] });
+  const gitCalls = [];
+  const withPrior = launch.launch({ run: file, branch: 'part-1' }, { run, git: (root, args) => { gitCalls.push(args.join(' ')); return { ok: true, out: 'abc1234 feat(X): CR' }; } });
+  assert.deepStrictEqual(gitCalls, ['log --reverse --format=%h %s origin/part-1..HEAD']);
+  const brief = fs.readFileSync(withPrior.promptPath, 'utf8');
+  assert.ok(brief.includes('- abc1234 feat(X): CR'), 'the commit is named');
+  assert.ok(brief.includes('A worktree that already holds a commit'));
+  const without = launch.launch({ run: file, branch: 'part-2' }, { run, git: () => ({ ok: true, out: '' }) });
+  assert.ok(!fs.readFileSync(without.promptPath, 'utf8').includes('A worktree that already holds a commit'));
+  assert.strictEqual(launch.priorCommits('/nowhere', 'x', () => ({ ok: false, out: '' })), 'none');
+});

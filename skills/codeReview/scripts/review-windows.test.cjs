@@ -193,3 +193,40 @@ test('a target with a gaps step closes its open items before its cross-file pass
   assert.deepStrictEqual([calls[1].options.agentType, calls[1].options.model, calls[1].options.effort], ['doh:codereview-walker', 'sonnet', 'medium']);
   assert.deepStrictEqual([result.targets[0].gaps, result.targets[0].cross], ['GAPS DONE', 'CROSS DONE']);
 });
+
+// A walker the rate limit stopped ended its lane for good: six lanes kept asking at the pace that
+// had just been refused, and the window went back to the conversation.
+test('a walker stopped by a rate limit is started again, with half the lanes from then on', async () => {
+  const args = { lanes: 4, targets: [{ dir: 'w', windows: [['1-1', '', ''], ['2-2', '', ''], ['3-3', '', ''], ['4-4', '', ''], ['5-5', '', ''], ['6-6', '', ''], ['7-7', '', ''], ['8-8', '', '']], cross: {} }] };
+  const started = [];
+  let running = 0;
+  const agent = async (prompt) => {
+    started.push({ prompt, running: ++running });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    running--;
+    if (prompt.includes('window01') && started.filter((s) => s.prompt === prompt).length === 1) throw new Error('API Error: 429 rate limit reached');
+    return prompt.includes('cross-file') ? 'CROSS DONE' : 'WINDOW DONE x';
+  };
+  const parallel = (thunks) => Promise.all(thunks.map((thunk) => thunk()));
+  const result = await new AsyncFunction('agent', 'parallel', 'phase', 'log', 'args', body)(agent, parallel, () => {}, () => {}, args);
+  assert.deepStrictEqual([result.targets[0].walked, result.targets[0].failed, result.targets[0].cross], [8, [], 'CROSS DONE']);
+  assert.strictEqual(started.filter((s) => s.prompt.includes('window01')).length, 2, 'started again');
+  assert.ok(started.slice(6).every((s) => s.running <= 2), `two lanes after the limit: ${started.map((s) => s.running).join(' ')}`);
+});
+
+// Lanes started in one instant each wrote the walker's system prompt to the prompt cache - 17k
+// tokens at the write price per lane; the first one's write is what the others read.
+test('the first walker gets a head start, so the other lanes read the prompt cache it wrote', async () => {
+  const args = { lanes: 3, warmMs: 60, targets: [{ dir: 'w', windows: [['1-1', '', ''], ['2-2', '', ''], ['3-3', '', '']], cross: {} }] };
+  const at = [];
+  const agent = async (prompt) => {
+    at.push(Date.now());
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return prompt.includes('cross-file') ? 'CROSS DONE' : 'WINDOW DONE x';
+  };
+  const parallel = (thunks) => Promise.all(thunks.map((thunk) => thunk()));
+  const result = await new AsyncFunction('agent', 'parallel', 'phase', 'log', 'args', body)(agent, parallel, () => {}, () => {}, args);
+  assert.strictEqual(result.targets[0].walked, 3);
+  assert.ok(at[1] - at[0] >= 50 && at[2] - at[0] >= 50, 'the other lanes start after the head start: ' + at.map((x) => x - at[0]).join(' '));
+  assert.ok(at.length === 4, 'three windows and the cross-file pass');
+});

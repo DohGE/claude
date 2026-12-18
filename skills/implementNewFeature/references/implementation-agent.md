@@ -45,24 +45,33 @@ Every call you make re-reads your whole context, so one agent that writes nine t
 code pays for all of it on every call of the last task — measured at ~200 000 tokens per call on
 one run. With more than three tasks in the plan, you are the coordinator: you write no application
 code yourself, and each task — or a small group of consecutive tasks that touch the same files, at
-most three — goes to a fresh helper (Agent tool; `subagent_type: "doh:pipeline-worker"` when your
-Agent tool lists it — the file and shell tools a task needs, ~9k tokens of context on every
-call against a general-purpose agent's ~37k — else `general-purpose`; NOT in the background: the call
-returns with the helper's reply, so you never end your turn while it works; no `model`: it runs on
-yours), one after another, never two at once (they would edit one tree).
+most three — goes to a fresh helper, one after another, never two at once (they would edit one
+tree).
 
-- Its prompt names: `{{ROOT}}` as the only place it writes; the plan file and the `### Task N`
-  headings it owns (it reads them itself — never paste the plan); `spec.md`, the approved mockups
-  and `ui-design.md` when they exist; the "Running tests and builds" and "Coding rulebook" sections
-  of THIS file by path (`{{SESSION}}/prompts/implementation.md`) as rules it follows verbatim;
-  what the tasks before it left that it builds on (file paths and interfaces, two or three lines);
-  never `git commit`; and the reply it ends with, one JSON line:
-  `{"tasks":[N…],"files":["…"],"deviations":["…"],"summary":"<two sentences>"}`.
-- When its reply is back, verify before the next task: its files exist,
+- Its brief is rendered, never composed by you:
+  `node "{{SKILL_DIR}}/scripts/task-info.cjs" --port={{PORT}} --task={{TASK_ID}} --step=4 --render --phase=helper --tasks=<N[,M…]> "--builds-on=<what the tasks before it left that it builds on: file paths and interfaces, two or three lines>"`
+  → one JSON object: `prompt` (the helper's whole prompt — pass it as it is; without a
+  `plan.md` add your plan's text for those tasks under `## Your tasks`, and nothing else),
+  `subagentType` (`fallback` when your Agent tool does not list it: the worker type carries ~9k
+  tokens of context on every call against a general-purpose agent's ~37k), `resultFile` and
+  `wait`. `errors` not empty → do NOT spawn: the message says what is missing. No `model`: a
+  helper runs on yours.
+- Spawn it in the BACKGROUND (`run_in_background: true`), and in the SAME message run its `wait`
+  command with the launch's agent id in place of `<agentId>` — when the id is only in the launch's
+  answer, the wait is the next message's one call. `PART_PENDING` → the same command again, and
+  nothing else in that message: a slice is under three minutes, so your prompt cache never
+  expires while a helper works (after a foreground helper that works past five minutes, the
+  call that follows pays for this whole conversation again). Never end your turn while a helper
+  runs, and never `sleep`.
+  `PART_READY <resultFile>` → Read it: the helper's JSON.
+  `PART_READY <…done.json>` alone → the helper ended without its result file: that record's
+  `message` is its last message — treat it as a red verdict. Sixteen pending slices in a row
+  (forty minutes) → the helper is lost: go on as for a red verdict.
+- When its result is back, verify before the next task: its files exist,
   `git -C "{{ROOT}}" status --porcelain` shows them, and the specs of its files pass
   (`checks.cjs --only=test --command="<related-tests command>"`, read as below). A red verdict goes
-  to a fresh helper (you have no SendMessage): the same prompt, its reply and the `errorsPath`
-  added. Post the progress line per task.
+  to a fresh helper (you have no SendMessage): the same call with
+  `--errors=<the errorsPath>` added. Post the progress line per task.
 - Keep only the JSON lines: files, deviations, summaries. Never read the helpers' code into your
   own context beyond what a failing verification needs.
 

@@ -133,6 +133,13 @@ A session that only runs doh needs none of the MCP servers but `headroom`: start
 prints, from the session's transcripts, the tokens and turns of the main conversation and of every sub-agent by type and model, the ten heaviest conversations, the turns that only waited, codeReview's refused parts by reason, tool errors and what the shell calls did.
 Run it in a fresh conversation, not in the one it measures.
 
+    node "<plugin>/scripts/session-metrics.cjs" --since=<YYYY-MM-DD> [--project=<project path>] [--out=<file>]
+
+does the same for every session since that day in which a doh skill ran (of one project with `--project`): each session with its skills and totals, then the same tables summed over all of them.
+
+A session in which a doh skill ran also leaves its numbers by itself when it ends: `.claude/doh/metrics/<date>-<time>-<session>.json` in the project, when doh keeps its run files there.
+That is the plugin's `SessionEnd` hook; the transcripts are read by a process of its own, so the session's end waits for nothing.
+
 ### Undo
 
     headroom unwrap claude

@@ -47,6 +47,10 @@ test('a retry hands on only the user\'s lines from after the failure', () => {
   assert.deepStrictEqual(afterFailure(step), [{ text: 'chrome fixed', time: '2026-10-29T16:00:00Z', attachments: ['a.png'] }]);
   const out = info({ id: 't2', steps: [{ id: 5, ...step }], step1: { agents } }, 5);
   assert.strictEqual(out.step.userAfterFailure.length, 1);
+  assert.strictEqual(out.step.droppedQuestion, undefined);
+  const dropped = { id: 'backend1', text: 'Start the backend', options: ['it answers now'] };
+  assert.deepStrictEqual(info({ id: 't2', steps: [{ id: 5, ...step, droppedQuestion: dropped }], step1: { agents } }, 5).step.droppedQuestion, dropped,
+    'a resumed step names the question its dead agent had asked');
   assert.strictEqual(out.walkerFlags.review, '--walker-model=sonnet --walker-effort=medium');
 });
 
@@ -196,4 +200,102 @@ test('a rendered brief is a line of the step\'s log: which agent starts, on what
   assert.strictEqual(startEntry(4, '', '', { model: 'opus', effort: 'high' }), 'Agent starting: Implementation (opus, effort high)');
   assert.strictEqual(startEntry(5, 'author', 'login.spec.cjs', { model: 'sonnet', effort: 'medium' }), 'Agent starting: Validation & E2E - author login.spec.cjs (sonnet, effort medium)');
   assert.strictEqual(startEntry(9, 'regression-fix', '', { model: 'inherit', effort: '' }), 'Agent starting: Final Code Review - regression-fix (inherit)');
+});
+
+test('an implementation helper gets a brief of its own: its tasks, what it reads, where its result goes and how it is spawned', () => {
+  const { renderFile } = require('../../../scripts/render-agent-prompt.cjs');
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-info-helper-'));
+  try {
+    const session = path.join(dir, 'tasks', 't1');
+    fs.mkdirSync(path.join(session, 'generated-mockups'), { recursive: true });
+    for (const name of ['plan.md', 'spec.md', 'generated-mockups/manifest.json']) fs.writeFileSync(path.join(session, name), 'x');
+    const task = { id: 't1', root: '/w/t1', base: 'master', step1: { agents } };
+    const here = { run: { sessionDir: dir, projectDir: '/p', language: '' }, port: 9999, language: 'Polish', renderer: renderFile, phase: 'helper' };
+    const first = render(task, 4, { ...here, tasks: [4, 5], buildsOn: 'Task 3 left src/app/nodes/nodes.service.ts with scan(): Observable<Scan>.' });
+    assert.deepStrictEqual([first.errors, first.warnings], [[], []]);
+    assert.strictEqual(path.basename(first.out), 'implementation-helper-4-5.md');
+    const slash = (p) => p.replace(/\\/g, '/');
+    assert.strictEqual(slash(first.resultFile), `${slash(session)}/results/helper-4-5.json`);
+    assert.deepStrictEqual([first.subagentType, first.fallback, first.runInBackground, first.model, first.effort], ['doh:pipeline-worker', 'general-purpose', true, '', 'low'],
+      'no model: a helper runs on the coordinator\'s');
+    assert.strictEqual(first.prompt, `Your complete instructions are in the file ${slash(first.out)}. Read it in full with the Read tool before doing anything else, then follow it exactly. It is already resolved: every path it names is final. You implement Task 4 and Task 5 of the plan and end with the single JSON object it specifies.`);
+    assert.match(first.wait, /wait-part\.cjs" --path=".*results\/helper-4-5\.json" --agent=<agentId>$/);
+    const brief = fs.readFileSync(first.out, 'utf8');
+    assert.match(brief, /`### Task 4`, `### Task 5`/);
+    assert.match(brief, /plan\.md/);
+    assert.match(brief, /spec\.md/);
+    assert.match(brief, /generated-mockups\/manifest\.json/);
+    assert.ok(!/ui-design\.md|story\.md/.test(brief), 'only what exists is named');
+    assert.match(brief, /Task 3 left src\/app\/nodes\/nodes\.service\.ts/);
+    assert.ok(!/second attempt/i.test(brief));
+    // A second attempt names what was red; no plan file: the tasks come with the spawn prompt.
+    fs.rmSync(path.join(session, 'plan.md'));
+    const again = render(task, 4, { ...here, tasks: [7], errorsPath: '/s/checks/test.errors.txt' });
+    const second = fs.readFileSync(again.out, 'utf8');
+    assert.match(second, /second attempt[\s\S]*\/s\/checks\/test\.errors\.txt/i);
+    assert.match(second, /## Your tasks/);
+    assert.match(second, /Nothing yet: yours is the first/);
+    assert.deepStrictEqual(render(task, 4, { ...here, tasks: [] }).errors, ['--phase=helper needs --tasks=<n[,m…]>: the plan\'s task numbers, three at most']);
+    assert.deepStrictEqual(render(task, 4, { ...here, tasks: [1, 2, 3, 4] }).errors, ['--phase=helper needs --tasks=<n[,m…]>: the plan\'s task numbers, three at most']);
+    assert.deepStrictEqual(parseArgs(['--port=9999', '--task=t1', '--step=4', '--render', '--phase=helper', '--tasks=4-6', '--builds-on=a b', '--errors=/e.txt']).tasks, [4, 5, 6]);
+    assert.deepStrictEqual(parseArgs(['--port=9999', '--task=t1', '--step=4', '--render', '--phase=helper', '--tasks=2,9']).tasks, [2, 9]);
+    assert.throws(() => parseArgs(['--port=9999', '--task=t1', '--step=4', '--render', '--phase=helper']), /--tasks=/);
+    assert.strictEqual(path.basename(render(task, 4, { ...here, phase: '' }).out), 'implementation.md', 'step 4 without a phase is the implementation agent');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a render names the agent type and the whole spawn prompt; a browser role loads its tools in its first call', () => {
+  const os = require('node:os');
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-info-prompt-'));
+  try {
+    const session = path.join(dir, 'tasks', 't1');
+    fs.mkdirSync(path.join(session, 'validation'), { recursive: true });
+    const task = { id: 't1', root: '/w/t1', base: 'master', step1: { agents } };
+    let asked = null;
+    const here = { run: { sessionDir: dir, projectDir: '/p', language: '' }, port: 9999, language: 'Polish', renderer: (o) => { asked = o; return { out: o.out, errors: [], warnings: [] }; } };
+    const slash = (p) => p.replace(/\\/g, '/');
+    const pointer = (out, who) => `Your complete instructions are in the file ${slash(out)}. Read it in full with the Read tool before doing anything else, then follow it exactly. It is already resolved: every path, port and id it names is final. You are the ${who} agent of task t1, and you end with the single JSON object it specifies.`;
+    const impl = render(task, 4, here);
+    assert.deepStrictEqual([impl.subagentType, impl.fallback, impl.prompt], ['doh:pipeline-step', 'general-purpose', pointer(impl.out, 'Implementation')]);
+    assert.strictEqual(render(task, 9, here).subagentType, 'doh:pipeline-step');
+    assert.strictEqual(render(task, 2, here).subagentType, 'doh:pipeline-worker');
+    const author = render(task, 5, { ...here, phase: 'author', spec: 'nodes.spec.cjs' });
+    assert.deepStrictEqual([author.subagentType, author.prompt], ['doh:pipeline-worker', pointer(author.out, 'Validation & E2E - author nodes.spec.cjs')]);
+    assert.strictEqual(render(task, 9, { ...here, phase: 'regression-fix' }).subagentType, 'doh:pipeline-worker');
+    // The browser roles: a general-purpose agent, whose first call loads every Chrome tool at once.
+    const prepare = render(task, 5, { ...here, phase: 'prepare' });
+    assert.deepStrictEqual([prepare.subagentType, prepare.fallback], ['general-purpose', 'general-purpose']);
+    assert.match(prepare.prompt, /^Your FIRST call, before you read anything: ToolSearch with `select:mcp__claude-in-chrome__tabs_context_mcp,[^`]*mcp__claude-in-chrome__select_browser` - ONE call/);
+    assert.ok(prepare.prompt.endsWith(pointer(prepare.out, 'Validation & E2E - prepare')));
+    assert.match(asked.values.CHROME_TOOLS, /^select:mcp__claude-in-chrome__tabs_context_mcp,.*select_browser$/);
+    // The verify agent needs them only when the plan kept the extension.
+    fs.writeFileSync(path.join(session, 'validation', 'plan.json'), JSON.stringify({ extension: 'off' }));
+    const off = render(task, 5, { ...here, phase: 'verify' });
+    assert.strictEqual(off.prompt, pointer(off.out, 'Validation & E2E - verify'));
+    fs.writeFileSync(path.join(session, 'validation', 'plan.json'), JSON.stringify({ extension: 'on' }));
+    const on = render(task, 5, { ...here, phase: 'verify' });
+    assert.match(on.prompt, /^Your FIRST call, before you read anything: ToolSearch with `select:mcp__claude-in-chrome__tabs_context_mcp,[^`]*resize_window` - ONE call/);
+    assert.ok(!/select_browser/.test(asked.values.CHROME_TOOLS), 'the verify agent picks no browser');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the browser roles go to doh:pipeline-browser only when DOH_BROWSER_AGENT=on; the definition holds what they use', () => {
+  const fs = require('node:fs');
+  const { agentTypeOf } = require('./task-info.cjs');
+  assert.strictEqual(agentTypeOf(5, 'prepare', {}), 'general-purpose');
+  assert.strictEqual(agentTypeOf(5, 'verify', { DOH_BROWSER_AGENT: 'on' }), 'doh:pipeline-browser');
+  assert.strictEqual(agentTypeOf(5, 'prepare', { DOH_BROWSER_AGENT: 'ON' }), 'doh:pipeline-browser');
+  assert.strictEqual(agentTypeOf(5, 'author', { DOH_BROWSER_AGENT: 'on' }), 'doh:pipeline-worker', 'an author drives no browser');
+  assert.strictEqual(agentTypeOf(4, '', { DOH_BROWSER_AGENT: 'on' }), 'doh:pipeline-step');
+  const definition = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'agents', 'pipeline-browser.md'), 'utf8');
+  const tools = (definition.match(/^tools:\s*(.+)$/m) || ['', ''])[1].split(',').map((s) => s.trim());
+  for (const tool of ['Read', 'Write', 'Edit', 'Grep', 'Glob', 'Bash', 'Agent', 'SendMessage', 'Skill', 'ToolSearch', 'mcp__claude-in-chrome__*']) assert.ok(tools.includes(tool), tool);
+  assert.match(definition, /^name: pipeline-browser$/m);
 });

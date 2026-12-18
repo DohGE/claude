@@ -1,7 +1,7 @@
 ---
 name: fixPr
-description: Use when the user wants one or more pull requests brought to a clean state - takes a list of branches separated by `;` or `,` like codeReview, fixes every UNRESOLVED review thread and the pull request conversation from the GitHub API AND every red command in the project's own lint/typecheck/unit-test/build gate, in a background sub-agent per branch inside its own git worktree, and lands one commit named after the pull request title, rebased onto the base - a stack of pull requests (each based on another one's branch) lands bottom-up, each part moved onto its landed parent; with --local=<ids> it fixes those findings of the branch's doh codeReview reports instead of the pull request comments
-argument-hint: "<branch>[;<branch>…] [--local=<id>[,<id>…]] [--task=\"<change>\"] [--restack] [--safe-only] [--resume[=<runPath>]] [--dry-run] [--no-push] [--no-reply] [--keep-worktree] [--project=<path>]"
+description: Use when the user wants one or more pull requests brought to a clean state - takes a list of branches separated by `;` or `,` like codeReview, fixes every UNRESOLVED review thread and the pull request conversation from the GitHub API AND every red command in the project's own lint/typecheck/unit-test/build gate, in a background sub-agent per branch inside its own git worktree, and lands one commit named after the pull request title (the pull request keeps ONE fix commit - a later run adds to it), rebased onto the base - a stack of pull requests (each based on another one's branch) lands bottom-up, each part moved onto its landed parent; with --local=<ids>, --local=all or --local=report:<path> it fixes those findings of the branch's doh codeReview reports instead of the pull request comments
+argument-hint: "<branch>[;<branch>…] [--local=<id>[,<id>…]|all[:<severity>+…]|report:<path>] [--task=\"<change>\"] [--restack] [--safe-only] [--resume[=<runPath>]] [--dry-run] [--no-push] [--no-reply] [--keep-worktree] [--project=<path>]"
 hooks:
   PreToolUse:
     - hooks:
@@ -102,9 +102,12 @@ Without that tool, re-read the file or re-run the command with narrower output.
 - The agent ends its work in a fixed order: it fixes the comments, checks every one of them again
   against the final code and Greps the uses of everything it changed, reviews its own change (itself
   for a small one, a `/doh:codeReview staged` sub-agent for a larger one) and applies the findings
-  that leave behaviour as it is, brings the gate green, commits, and lands the commit as its target's `landing` says: `rebase` - onto
+  that leave behaviour as it is, brings the gate green, commits (`fix-commit.cjs`: ONE fix commit
+  per pull request - a later run's changes go INTO the commit an earlier run left, never a second
+  `CR` beside it), and lands the commit (`fix-land.cjs`) as its target's `landing` says: `rebase` - onto
   `origin/<pr.base>` (a conflict or a red gate after the rebase → it stays un-rebased) and push, with
-  `--force-with-lease` pinned to the remote state it started from when the rebase rewrote the branch;
+  `--force-with-lease` pinned to the remote state it started from when the rebase, or the fold into
+  a commit origin already had, rewrote the branch;
   `keep-base` - the bottom of a stack: rebased only when it no longer merges into its base, since a
   rebase there rewrites every part above it; `hold` - a part above the bottom: committed, never
   rebased or pushed by the agent. A held part lands through `restack.cjs` (Step 5) once its parent has.
@@ -125,9 +128,11 @@ Without that tool, re-read the file or re-run the command with narrower output.
 - Your own conversation is read again on every turn, by you. After a dispatch you end the turn and
   wait for the completion notification - never a turn that only looks whether an agent is done (53
   such turns in the main threads of one month's runs). What an agent or a script wrote to a file you
-  take from the script that reads it, never by printing the file. Tools that are deferred - the
-  headroom retrieve tool, `SendMessage`, `TaskStop` - you load in ONE `ToolSearch` call when the run
-  starts: a call in the middle of a run puts the tool list anew into every later turn (25 such calls).
+  take from the script that reads it, never by printing the file. Tools that are deferred you load
+  in ONE call, as the run's first action and never again:
+  `ToolSearch` with `select:SendMessage,TaskStop,mcp__headroom__headroom_retrieve` (leave out a name
+  your tool list does not have). A call in the middle of a run puts the tool list anew into every
+  later turn (25 such calls, 1.3M tokens of one run).
 - A run that stopped half way (the session died, the orchestrator was killed) goes on with
   `--resume` (Step 1b), never by hand. On 2026-11-18 a hand push after a crash skipped the
   `keep-base` check, and the bottom part conflicted with its base on GitHub.
@@ -149,8 +154,13 @@ Without that tool, re-read the file or re-run the command with narrower output.
      with those ids (the 8 hex characters a finding shows on the report page), looked up in each
      named branch's reports, newest run first, instead of the pull request's comments. Everything
      else stays as it is: the pull request still names the base, the commit message and the push, and
-     its gate is brought green. A `--local` with no id → stop and say, in Polish, that it needs the
-     ids (`/doh:fixPr feature/a --local=da3d32cd,b4309764`).
+     its gate is brought green. `--local=all` → every finding of each named branch's NEWEST report
+     (`--local=all:critical+high` only those severities); `--local=report:<path>` → every finding of
+     that one `raport.html` / `raport.md`, for one branch. The same wish in the user's own words
+     ("popraw wszystko z review", "napraw findingi z raportu", "tylko krytyczne i wysokie") is
+     `--local=all` (with the severities): never read a report yourself for its ids. A `--local` with
+     nothing after it → stop and say, in Polish, that it needs the ids, `all` or a report
+     (`/doh:fixPr feature/a --local=da3d32cd,b4309764`, `/doh:fixPr feature/a --local=all`).
    - `--task="<change>"` → `TASK=<change>`: one more change the user wants in the named branch,
      beside its comments - the request of 2026-11-05 "add … to the Load into tooltip of part-1".
      It reaches the agent as the comments file's `task` item. Free text the user wrote after the
@@ -320,26 +330,36 @@ the run goes on, and the agents meet the red gate themselves.
 
 ## Step 3 — Launch each branch: worktree and brief
 
-Start every target's launch in the background (Bash, `run_in_background: true`), one call each, in
-`targets` order (the bottom of a stack first), without waiting for any of them:
+Launch every target with ONE call, in the foreground (Bash, `timeout: 175000`):
 
-    node "<SKILL_DIR>/scripts/fixpr-launch.cjs" --run="<runPath>" --branch="<branch>" --push=<yes|no> --language=<language> [--safe-only=yes]
+    node "<SKILL_DIR>/scripts/fixpr-launch.cjs" --run="<runPath>" --all=yes --push=<yes|no> --language=<language> [--safe-only=yes]
 
-A launch in the foreground blocks every launch after it: on 2026-11-18 one part's install ran past
-the 600 s tool timeout and held the launches of the three parts above it. The launches run side by
-side (worktree.cjs takes a repository lock for its git steps). Spawn each target's agent (Step 4)
-when its launch's completion notification arrives - the JSON below is the last line of that
-launch's output file - and only once every target before it in `targets` is spawned or out of the
-run: a launch that finishes
-early waits for the ones below it, so the spawns keep the bottom-first order. Never spawn an agent
-before its own launch has finished, and never wait for every launch before the first spawn: on
-2026-11-03 five worktrees made one after another held the first agent back nineteen minutes.
+It starts one launch per target, side by side and detached (worktree.cjs takes a repository lock
+for its git steps), waits for them at most 100 seconds and prints one line per target, in `targets`
+order (the bottom of a stack first; FIXED IDENTIFIERS):
+
+- `LAUNCHED <json>` - that target's launch has ended: its JSON (below) says ready, refused or skipped.
+- `LAUNCH_PENDING <branch> <file>` - still running (an install: minutes). The launch goes on by
+  itself; ask again with `--collect=yes` in place of `--all=yes` (same call, `timeout: 175000`) -
+  it starts nothing, waits up to 100 seconds more and prints every target's line anew.
+
+One background call per target cost a call and a notification turn each - seven of both for a stack
+of seven - for launches that link `node_modules` and end in seconds; and a launch in the foreground,
+alone, blocked every launch after it (2026-11-18: an install past the 600 s tool timeout). Spawn
+each target's agent (Step 4) from its `LAUNCHED` line, in `targets` order, and only once every
+target before it is spawned or out of the run: a launch that finished early waits for the ones
+below it, so the spawns keep the bottom-first order. Never spawn an agent before its own launch has
+ended, and never wait for every launch before the first spawn: spawn what the first answer allows,
+then `--collect=yes` for the rest (on 2026-11-03 five worktrees made one after another held the
+first agent back nineteen minutes).
 
 `--push=no` when `--no-push` was passed; `<language>` is the language THIS conversation is held in,
-named plainly (`Polish`, `English`, …). It makes the worktree (worktree.cjs) and renders the brief
-(`promptPath`) and the two files the agent reads at one step only (`visualBrief`, `landBrief`) from
-the run file and the worktree's answer; every value also goes to `varsPath`, which the agent's
-workers' briefs are rendered from. Parse its JSON:
+named plainly (`Polish`, `English`, …). A launch makes the worktree (worktree.cjs) and renders the
+brief (`promptPath`) and the two files the agent reads at one step only (`visualBrief`, `landBrief`)
+from the run file and the worktree's answer; every value also goes to `varsPath`, which the agent's
+workers' briefs and its commit and landing scripts read. One target alone (a resumed run's, Step 1b)
+is the same script with `--branch="<branch>"` in place of `--all=yes`: it prints the JSON itself.
+Parse each JSON:
 
 - `errors[]` non-empty → that branch is OUT of the run: report the error in Polish and move to the
   next target. The errors are deliberate refusals of worktree.cjs, each with the fix in its text,
@@ -367,11 +387,12 @@ workers' briefs are rendered from. Parse its JSON:
 - `linked: false` with a warning "node_modules was installed, not linked …" → the worktree
   installed instead of linking, and the warning says why; report it. An install that failed or was
   stopped at its time limit is a warning too: that agent skips its gate.
-- `visual: true` for the first time this run → start, in the background (Bash, `run_in_background: true`),
-  once: `node "<SKILL_DIR>/../implementNewFeature/scripts/ensure-playwright.cjs"`. The agents' look
-  at the running app needs it; on 2026-11-16 an agent installed it in the middle of its run.
-  A run where no target has `visual` gets no visual check: say once, in the summary, that a
-  `"visual"` key in `.claude/doh/checks.json` lets the agents look at their template fixes.
+- `visual: true` → the agents' look at the running app needs Playwright, and the first such launch
+  of the run already started its setup on its own (`visualSetup`: the log of
+  `ensure-playwright.cjs`; on 2026-11-16 an agent installed it in the middle of its run). Nothing
+  for you to start. A run where no target has `visual` gets no visual check: say once, in the
+  summary, that a `"visual"` key in `.claude/doh/checks.json` lets the agents look at their
+  template fixes.
 - Report the other `warnings[]` — a leftover folder removed, an install that failed (that agent
   skips its gate), the `.env*` files copied in. "Could not fetch origin/<branch> (<git's first
   line>)" should not come after a passed preflight; when it does, report that reason - the network or
@@ -388,7 +409,7 @@ back by worktree.cjs itself; never `git checkout` it by hand.
 
 ## Step 4 — One background agent per branch
 
-When its launch's notification has arrived (Step 3, in `targets` order): Agent tool,
+When its launch has answered `LAUNCHED` (Step 3, in `targets` order): Agent tool,
 `subagent_type: "doh:pipeline-step"` when your Agent tool lists that type, else `general-purpose`,
 background. The prompt is short and points at the rendered brief — it never repeats it:
 
@@ -449,8 +470,11 @@ A stack lands bottom-up; a branch outside any stack lands when its agent ends.
    - `noop` → nothing moved: the part already sat on its parent and origin had it, so its agent
      committed nothing. `fixpr-after.cjs` as in point 1 with `--pushed=no` and no `--commit`.
    - `conflict`, or `gate-red` with `briefVars` (`mode: adapt` - the move went through and the gate
-     is red on code the parts below changed) → the landing agent. Render its brief next to the fix
-     agent's (`<promptPath>` with `-restack` before `.md`):
+     is red on code the parts below changed) → the landing agent. The landing already rendered its
+     brief next to the fix agent's (`agentPrompt`: `<promptPath>` with `-restack` before `.md`),
+     with the pull request and the language the launch kept - spawn on that path. Only when the
+     answer holds no `agentPrompt` (`agentPromptErrors` says why; or a part outside the run) render
+     it yourself:
 
          node "<SKILL_DIR>/../../scripts/render-agent-prompt.cjs" --template="<SKILL_DIR>/references/restack-agent.md" --out="<restack prompt path>" --vars="<briefVars>" --set=PR_NUMBER=<pr.number> --set=PR_URL=<pr.url> --set=LANGUAGE=<language>
 
@@ -504,7 +528,7 @@ A stack lands bottom-up; a branch outside any stack lands when its agent ends.
 ## Step 5b — What CI says (once, after every branch has landed; not with `--no-push`)
 
 Start, in the background (Bash, `run_in_background: true`), once every branch has landed or stopped
-and at least one pushed:
+and at least one pushed - in the SAME message as Step 6's summary, which never waits for it:
 
     node "<SKILL_DIR>/scripts/ci-status.cjs" --run="<runPath>" --timeout-min=15
 
@@ -512,33 +536,41 @@ It reads the commit statuses and check runs of each pushed commit through the Gi
 until none is pending - never past `--timeout-min` - and for a red Jenkins build reads
 `<build>/consoleText` (when it needs no login) for the decisive lines: TypeScript errors,
 `FAIL <spec>`, the `Tests:` / `Test Suites:` totals, `ERROR:`. Each branch's answer goes to
-`<checksDir>/ci-status.json`, rewritten every round. Do Step 5c meanwhile; run Step 6 when it ends.
+`<checksDir>/ci-status.json`, rewritten every round. The summary of Step 6 says "CI sprawdzane w
+tle" for a pushed commit CI has not answered for yet; when this script's completion notification
+arrives, print the one section again and nothing else:
+
+    node "<SKILL_DIR>/scripts/fixpr-summary.cjs" --run="<runPath>" --only=ci
+
+A summary held back for CI kept every other line of it from the user for up to fifteen minutes.
 On 2026-11-18 Jenkins failed four of seven parts after seven green gates, and nobody looked until
 the user did. A red CI is reported, never repaired in this run: the user decides on a new
 `/doh:fixPr` of that branch, whose agent gets the red lines from the summary.
 
-## Step 5c — Keep what the comments taught (once, after every branch has landed)
+## Step 5c — Keep what the comments taught (the summary offers it; nothing to ask)
 
-Skip this step under `--local`: every finding there comes from the review's own rules, and the 31
-lessons offered after such a run on 2026-11-16 were refused, every one. Otherwise, when any result
-file carries `lessons`:
+`fixpr-summary.cjs` offers what the fixed comments taught on its own (never under `--local`: every
+finding there comes from the review's own rules, and the 31 lessons offered after such a run on
+2026-11-16 were refused, every one): its section "Lekcje z komentarzy" names a file with every
+candidate numbered - the ones the project's rules already hold marked - and the command that adds
+them. Never ask about them (AskUserQuestion) before or after the summary: the question held a
+finished run's summary back 25 times, 539 minutes in all, in a month's runs. Only when the user
+answers the summary with a wish to add them ("dodaj lekcje", "dodaj lekcje 1,3"):
 
-    node "<SKILL_DIR>/../codeReview/scripts/pr-lessons.cjs" --action=list --project="<PROJECT>" --from="<each target's reportPath>.result.json,…"
-
-Show the user, in Polish, every candidate numbered (its rule, group and source), the ones the
-project's rules already hold or another candidate words differently (`known`: a file, or `#<n>`)
-marked, and ask (AskUserQuestion): add all new ones / only the numbers I give / none. Then:
-
-    node "<SKILL_DIR>/../codeReview/scripts/pr-lessons.cjs" --action=add --project="<PROJECT>" --from="<the same files>" [--pick=<numbers>]
+    node "<SKILL_DIR>/../codeReview/scripts/pr-lessons.cjs" --action=add --project="<PROJECT>" --from="<the files the offer names>" [--pick=<numbers>]
 
 It writes `.claude/doh/local/pr-lessons-<group>.md`, a project rule file codeReview loads; name the
-files in the summary. Never add one the user did not choose.
+files it answers with. Never add one the user did not choose.
 
 ## Step 6 — Terminal summary (Polish)
 
-After every branch has landed (or stopped):
+After every branch has landed (or stopped), without waiting for CI (Step 5b):
 
     node "<SKILL_DIR>/scripts/fixpr-summary.cjs" --run="<runPath>"
+
+Its last line, `SUMMARY_FILE <path>` (FIXED IDENTIFIER), names the file the same text went to: when
+what the call printed looks cut or folded (an output filter drops repeated and "error" lines), Read
+that file - never run the script again for it. Leave that line out of your message.
 
 It prints the summary from the run file and the result files: first, when the main checkout's
 `node_modules` was lost during a removal or found broken by a launch, that section, with the install
@@ -554,9 +586,9 @@ never call it green) and every branch no agent ran for (no comments, CI green), 
 per pushed branch (Step 5b: green, red with its decisive lines, or still running), every
 stack bottom-first with each pair that does not sit on its parent (restack.cjs verify) and its
 command, whether each bottom still merges into its base, the checkouts to `git pull --rebase`, and every commit a re-spawned agent built on
-(`priorCommits`). Your final message is that text as it is,
-followed only by what no file holds: errors and warnings of Steps 1-5 not reported yet, the lessons
-added in 5c with their files, the cascade's rows, and the note on a missing `visual` key.
+(`priorCommits`), and what the comments taught, as a file to decide from (Step 5c). Your final
+message is that text as it is, followed only by what no file holds: errors and warnings of Steps
+1-5 not reported yet, the cascade's rows, and the note on a missing `visual` key.
 
 Then stop. Do not offer to merge, do not offer to open a pull request, and do not remove a worktree
 the user has not been told about yet.
@@ -579,7 +611,10 @@ the user has not been told about yet.
 | "The agent is still running, I will summarise what it will probably find" | A result that has not arrived is not a result. Say it is still running. |
 | "part-4 finished first, I will land it now" | A held part lands after its parent, through `restack.cjs`. Landed earlier, it sits on a parent that is about to change. |
 | "A leftover fixpr-* folder blocks the branch, I will delete it" | `worktree.cjs add` clears a leftover that holds nothing of its own. One it keeps holds something - the error names it; the user decides. |
-| "A launch is usually quick, I will run it in the foreground" | An install can take ten minutes; in the foreground it hits the 600 s tool timeout and holds every launch after it (2026-11-18). Background, always; spawn on its notification. |
+| "I will launch each branch with its own background call" | `fixpr-launch.cjs --all=yes` starts them all, detached, and answers within 100 seconds; a slow install stays `LAUNCH_PENDING` and `--collect=yes` reads it later. A call and a notification turn per target was seven of each for a stack of seven. |
+| "The agent made a second `CR` commit - the pull request had one already" | `fix-commit.cjs` folds a run's changes into the fix commit the branch ends in. An agent that ran `git commit` itself went around it: report the two commits, never squash them yourself. |
+| "CI is still running, I will hold the summary" | The summary never waits: it says "CI sprawdzane w tle", and `--only=ci` prints that section when `ci-status.cjs` ends. |
+| "I will ask which lessons to add before the summary" | The summary offers them as a file with its command. A question there held 25 finished runs back, 539 minutes in all. |
 | "The worktree's gate needs a package, I will `npm ci` there" | Through the linked `node_modules` an install empties the main checkout's packages. The package is missing in the main checkout: the user installs there. |
 | "The user's checkout is on that branch, so it is out" | Not any more: it is fixed on `doh-fixpr/<branch>` and pushed to the pull request. Only unpushed local commits keep it out. |
 | "I will write one script that rebases the whole stack" | `restack.cjs --action=stack` is that script (`/doh:restack`). A hand-made one that force-pushes was refused by the auto-mode classifier on 2026-11-06. |

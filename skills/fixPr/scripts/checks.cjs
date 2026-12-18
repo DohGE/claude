@@ -842,6 +842,7 @@ function expandFiles(command, files, limit = lineLimit) {
 // directory (mkdir is atomic) holding its owner's pid; one whose owner is gone is taken over.
 const defaultSlotsDir = () => path.join(os.tmpdir(), 'doh-checks-slots');
 const defaultSlots = () => Math.max(1, Math.floor(os.cpus().length / 4));
+const defaultMinFreeMb = 1536;
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const pidAlive = (pid) => {
   try {
@@ -860,7 +861,11 @@ const pidAlive = (pid) => {
 const ticketName = (priority, at, pid) => `p${String(priority).padStart(2, '0')}-${String(at).padStart(13, '0')}-${pid}`;
 const ticketPid = (name) => Number((String(name).match(/-(\d+)$/) || [])[1]);
 
-function acquireSlot(count, { dir = defaultSlotsDir(), sleep = sleepSync, alive = pidAlive, now = Date.now, label = '', staleMs = 3 * 60 * minute, priority = defaultPriority } = {}) {
+// A free slot says nothing about memory: with `minFreeMb`, a step that would run BESIDE another one
+// waits while the machine has less than that free (an Angular build or a jest run takes 2-4 GB, and
+// a step starved of memory is a step that "times out"). It never waits when it would run alone, and
+// never past `memWaitMs` - a machine that is simply small still gets its gate.
+function acquireSlot(count, { dir = defaultSlotsDir(), sleep = sleepSync, alive = pidAlive, now = Date.now, label = '', staleMs = 3 * 60 * minute, priority = defaultPriority, minFreeMb = 0, freeMem = os.freemem, memWaitMs = 10 * minute } = {}) {
   if (!count) return { release: () => {}, waitedMs: 0, slot: null };
   fs.mkdirSync(dir, { recursive: true });
   const queue = path.join(dir, 'queue');
@@ -915,10 +920,12 @@ function acquireSlot(count, { dir = defaultSlotsDir(), sleep = sleepSync, alive 
     }
     return n;
   };
+  const starved = (freeSlots) => minFreeMb > 0 && freeSlots < count && now() - started < memWaitMs && freeMem() / 1048576 < minFreeMb;
   try {
     for (;;) {
       // Taken only when fewer live tickets sort ahead of this one than there are free slots.
-      if (ahead() < free()) {
+      const freeSlots = free();
+      if (ahead() < freeSlots && !starved(freeSlots)) {
         for (let i = 0; i < count; i += 1) {
           const slot = path.join(dir, `slot-${i}`);
           let taken = false;
@@ -1377,6 +1384,69 @@ function writeGateCache(cache, result) {
   }
 }
 
+// The worktree as it stands - tracked and untracked files, nothing ignored - as a git tree, hashed
+// through a copy of the index so that neither the real index nor HEAD is touched. null when git
+// cannot say.
+function workTreeHash(root) {
+  const index = gitOut(root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+  if (!index) return null;
+  const tmp = path.join(os.tmpdir(), `doh-gate-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  try {
+    if (fs.existsSync(index)) fs.copyFileSync(index, tmp);
+    const env = { ...process.env, GIT_INDEX_FILE: tmp };
+    const git = (args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true, env, maxBuffer: 64 * 1024 * 1024 });
+    if (git(['add', '-A']).status !== 0) return null;
+    const tree = git(['write-tree']);
+    return tree.status === 0 ? String(tree.stdout || '').trim() || null : null;
+  } catch {
+    return null;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+    fs.rmSync(`${tmp}.lock`, { force: true });
+  }
+}
+
+// One step that passed is a fact about one tree and one command line: lint, the typecheck and the
+// build of a fix agent's second and third pass ran again over a tree in which nothing they read
+// had changed (gates of 434, 803 and 597 s for three branches, 2026-12). Keyed by the worktree as
+// it stands (workTreeHash - an agent's passes run on uncommitted work, which the whole-gate cache
+// above never covers), the step and its resolved command lines, kept next to that cache. Only a
+// `passed` step is kept, only when the tree after it is the tree it started on (an agent that
+// edits while its gate runs proves nothing about either tree), and never a test step that ran no
+// test. e2e and the pre-commit hook are not keyed: they read more than the tree.
+const stepCacheSteps = ['lint', 'typecheck', 'test', 'build'];
+
+function makeStepCache(root, envKey) {
+  const common = gitOut(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (!common) return null;
+  let tree;
+  return {
+    fileFor(spec, lines) {
+      if (!stepCacheSteps.includes(spec.step)) return null;
+      if (tree === undefined) tree = workTreeHash(root);
+      if (!tree) return null;
+      const key = require('node:crypto').createHash('sha1').update(JSON.stringify({ tree, step: spec.step, lines: lines.map((l) => l.text), env: envKey || {} })).digest('hex');
+      return path.join(common, 'doh-gate-cache', `step-${key}.json`);
+    },
+    // Whether the tree the step started on is the tree still there; the next step starts from now.
+    settled() {
+      const now = workTreeHash(root);
+      const same = Boolean(now) && now === tree;
+      tree = now;
+      return same;
+    },
+  };
+}
+
+function readStepCache(file) {
+  try {
+    const hit = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return hit && hit.savedAt ? hit : null;
+  } catch {
+    return null;
+  }
+}
+
 function runChecks(options) {
   const cache = options.cache ? gateCacheKey(path.resolve(options.root), options) : null;
   const hit = cache ? readGateCache(cache) : null;
@@ -1505,7 +1575,9 @@ function runChecksUncached(options) {
     ...(options.slotsDir ? { dir: options.slotsDir } : {}),
     ...(options.slotSleep ? { sleep: options.slotSleep } : {}),
     priority: Number.isInteger(options.priority) ? options.priority : defaultPriority,
+    ...(options.minFreeMb ? { minFreeMb: options.minFreeMb } : {}),
   };
+  const stepCache = options.cache && !commandStep ? makeStepCache(root, options.env) : null;
   for (const spec of commandStep ? [commandStep] : gateSteps) {
     if (only.length > 0 && !only.includes(spec.step)) {
       result.steps.push(skippedStep(spec, `not selected by --only=${only.join(',')}`, outDir));
@@ -1520,7 +1592,7 @@ function runChecksUncached(options) {
     }
     const stepGate = gate || (spec.step === 'test' ? testGate : null);
     if (stepGate) {
-      runConfiguredStep(spec, stepGate, { root, outDir, run, env, changed, specs, scripts, slotCount, slotOptions, tests: options.tests, timeoutMs: options.timeoutMs, result, clock });
+      runConfiguredStep(spec, stepGate, { root, outDir, run, env, changed, specs, scripts, slotCount, slotOptions, tests: options.tests, timeoutMs: options.timeoutMs, result, clock, stepCache });
       continue;
     }
     const name = command ? null : spec.scripts.find((candidate) => typeof scripts[candidate] === 'string' && !(spec.step === 'test' && placeholderTest.test(scripts[candidate])));
@@ -1620,7 +1692,7 @@ function runChecksUncached(options) {
 // One gate step of a checks.json: each of its commands whose `files` the change touches, `{files}`
 // filled in, in one slot; the step fails with the first command that does.
 // `specs` (--specs): the spec files to run alone, through each entry's `related` command.
-function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs = null, scripts, slotCount, slotOptions = {}, tests = 'related', timeoutMs, result, clock = Date.now }) {
+function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs = null, scripts, slotCount, slotOptions = {}, tests = 'related', timeoutMs, result, clock = Date.now, stepCache = null }) {
   const configured = gate.steps[spec.step];
   if (configured === undefined) {
     result.steps.push({ ...skippedStep(spec, `not configured in ${gate.source}`, outDir), ...(spec.step === 'test' ? { noTests: true } : {}) });
@@ -1679,6 +1751,18 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
     return;
   }
   const jestMajor = spec.step === 'test' ? jestMajorOf(root) : 0;
+  const cacheFile = stepCache ? stepCache.fileFor(spec, lines) : null;
+  const kept = cacheFile ? readStepCache(cacheFile) : null;
+  if (kept) {
+    result.steps.push({
+      step: spec.step, label: spec.label, script: null,
+      command: lines.map((line) => invocationFor(spec, { command: line.text, scripts, name: null, packageManager: result.packageManager, jestMajor }).display).join(' ; '),
+      status: 'passed', exitCode: 0, timedOut: false, orphansKilled: [], durationMs: 0, logPath: null, errorsPath: null, errorsHead: null, truncated: false,
+      reason: `passed on this same tree with this same command at ${kept.savedAt}${kept.durationMs ? ` (${Math.round(kept.durationMs / 1000)} s then)` : ''}; not run again (--cache=no runs it)`,
+      cached: true,
+    });
+    return;
+  }
   const slot = acquireSlot(slotted ? slotCount : 0, { ...slotOptions, label: `${root} ${spec.step}` });
   const startedAt = Date.now();
   const outputs = [];
@@ -1725,6 +1809,14 @@ function runConfiguredStep(spec, gate, { root, outDir, run, env, changed, specs 
     outDir,
     slotWaitMs: slot.waitedMs,
   });
+  const recorded = result.steps[result.steps.length - 1];
+  if (cacheFile && recorded.status === 'passed' && !recorded.noTests && !rerun && stepCache.settled()) {
+    try {
+      writeResultFile(cacheFile, { savedAt: new Date().toISOString(), step: spec.step, command: recorded.command, durationMs: recorded.durationMs });
+    } catch {
+      // A step that cannot be kept only runs again.
+    }
+  }
 }
 
 // A step that ran: its log, the failure excerpt of a red one, and its entry in the result.
@@ -1831,7 +1923,9 @@ function main() {
     // A result file left by the previous pass would read as this pass already done.
     if (args.resultFile) fs.rmSync(args.resultFile, { force: true });
     const envSlots = /^\d+$/.test(process.env.DOH_CHECKS_SLOTS || '') ? Number(process.env.DOH_CHECKS_SLOTS) : null;
-    result = runChecks({ ...args, cache: args.cache === 'yes', slots: args.slots !== null ? args.slots : envSlots !== null ? envSlots : 'auto' });
+    // DOH_CHECKS_MIN_FREE_MB: the memory a step that runs beside another one waits for (0 turns it off).
+    const minFreeMb = /^\d+$/.test(process.env.DOH_CHECKS_MIN_FREE_MB || '') ? Number(process.env.DOH_CHECKS_MIN_FREE_MB) : defaultMinFreeMb;
+    result = runChecks({ ...args, cache: args.cache === 'yes', minFreeMb, slots: args.slots !== null ? args.slots : envSlots !== null ? envSlots : 'auto' });
   } catch (err) {
     result = {
       root: null, packageManager: null, gate: 'skipped', steps: [],
@@ -1851,7 +1945,7 @@ function main() {
 
 module.exports = {
   parseArgs, defaultRun, truncateLog, extractErrors, extraArgsFor, runChecks, exitCodeFor, gateSteps, staticStep, staticGateScript, reapTree,
-  precommitCommandFor, jestMajorOf, gateConfigOf, changedFilesOf, expandFiles, acquireSlot, writeResultFile,
+  precommitCommandFor, jestMajorOf, gateConfigOf, changedFilesOf, expandFiles, acquireSlot, writeResultFile, workTreeHash,
   nearSpecsOf, ticketName, detectTests, angularTestProjects, testPlanOf, ciTestGap, ciFilesOf, escapeRegex, specRegex,
   relatedLines, renderLines, ranNoTests, dotFolderOf, derivedRelated, readPackageJson, runWithRerun, sleptThrough,
   lintDaemonColdStart, lintDaemonOf, restartLintDaemon,

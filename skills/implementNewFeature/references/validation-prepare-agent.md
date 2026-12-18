@@ -107,10 +107,10 @@ are a different matter: see "Mocks".
 
 ### The extension: checked now, and the user decides when it fails
 
-Entry: invoke the `claude-in-chrome` skill if it is listed, then load EVERY tool this step uses in
-ONE call — `ToolSearch` with
-`select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__tabs_create_mcp,mcp__claude-in-chrome__tabs_close_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__read_page,mcp__claude-in-chrome__find,mcp__claude-in-chrome__get_page_text,mcp__claude-in-chrome__javascript_tool,mcp__claude-in-chrome__computer,mcp__claude-in-chrome__read_console_messages,mcp__claude-in-chrome__read_network_requests,mcp__claude-in-chrome__resize_window,mcp__claude-in-chrome__list_connected_browsers,mcp__claude-in-chrome__select_browser`.
-One call, now: a second load later, with a grown context, can cost that whole context again.
+Entry: invoke the `claude-in-chrome` skill if it is listed. Every tool this step uses was loaded
+by the ONE `ToolSearch` call your prompt opened with (`{{CHROME_TOOLS}}`); a prompt without that
+line → make that call now. Never a second load later: with a grown context it can cost that whole
+context again.
 
 Then prove it drives Chrome — right after the backend gate, BEFORE the unit tests and the dev
 server, so a broken extension costs the user one wait at the start instead of a failed step at the

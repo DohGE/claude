@@ -51,6 +51,8 @@ function page(markdown) {
   return rr.renderHtml(report, 'raport');
 }
 
+const writeMd = (dir) => { const file = path.join(dir, 'again.md'); fs.writeFileSync(file, MD); return file; };
+
 test('the Markdown report, when the run left one', (t) => {
   const dir = tempDir(t);
   const md = path.join(dir, 'raport.md');
@@ -59,7 +61,8 @@ test('the Markdown report, when the run left one', (t) => {
   assert.deepStrictEqual(out.errors, []);
   assert.strictEqual(out.source, md);
   assert.strictEqual(out.count, 2);
-  assert.deepStrictEqual(out.findings, EXPECTED);
+  assert.deepStrictEqual(out.findings.map(({ id, ...rest }) => rest), EXPECTED);
+  assert.ok(out.findings.every((f) => /^[0-9a-f]{8}$/.test(f.id)), 'each finding with the id its report shows: what a fix helper is handed');
 });
 
 test('the HTML payload, when the renderer deleted the Markdown', (t) => {
@@ -69,7 +72,8 @@ test('the HTML payload, when the renderer deleted the Markdown', (t) => {
   const out = rf.findingsOf({ report: path.join(dir, 'raport.md'), html });
   assert.deepStrictEqual(out.errors, []);
   assert.strictEqual(out.source, html);
-  assert.deepStrictEqual(out.findings, EXPECTED, 'the same list a Markdown report gives');
+  assert.deepStrictEqual(out.findings.map(({ id, ...rest }) => rest), EXPECTED, 'the same list a Markdown report gives');
+  assert.deepStrictEqual(out.findings.map((f) => f.id), rf.findingsOf({ report: writeMd(dir), html: '' }).findings.map((f) => f.id), 'and the same ids');
 });
 
 test('an empty review: no findings, and the report\'s own sentence for it', (t) => {

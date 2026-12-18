@@ -66,6 +66,9 @@ function findingsOf(options) {
   for (const file of report.files || []) {
     for (const f of file.findings || []) {
       result.findings.push({
+        // The id the report shows: what a fix helper is handed instead of the finding's text
+        // (codeReview's findings-for.cjs --ids prints it for the helper).
+        ...(f.id ? { id: f.id } : {}),
         file: file.path, severity: f.severity, lines: f.lines, problem: f.problem, rule: f.rule, expected: f.expected,
       });
     }

@@ -279,6 +279,14 @@
   .artifact-bar .k { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.8px;
           color:var(--accent); }
   .artifact-bar a { color:var(--text); }
+  /* A task no session drives: said where the user looks, not in a chip of the side rail. */
+  .stall-bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:0 0 12px;
+          padding:10px 14px; border:1px solid var(--warn); border-radius:10px;
+          background:var(--card-2); font-size:13px; }
+  .stall-bar[hidden] { display:none; }
+  .stall-bar .k { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.8px;
+          color:var(--warn); }
+  .stall-bar span.why { flex:1 1 320px; }
   .gate-actions { display:flex; gap:10px; flex-wrap:wrap; }
   /* What the step asks of the user, between its progress and its log: the question or the
      review is the one thing to act on, and what led up to it stays on screen around it. */
@@ -407,13 +415,17 @@
     <div class="rail-section" id="serverSection">
       <h2>Server</h2>
       <button id="shutdown" class="secondary">Shut down server</button>
-      <p class="hint" id="shutdownHint">Stops the stepper and every task's run. Press it once every
-        task is done: it also deletes the E2E credentials of every task.</p>
+      <button id="closeRun" class="secondary">Close run</button>
+      <p class="hint" id="shutdownHint">Both stop the stepper and every task's run, and delete the E2E
+        credentials of every task. After <b>Shut down server</b> a run with a task still in progress is
+        offered for resume at the next start; <b>Close run</b> ends it for good. A run with nothing in
+        progress — every task at its summary or with its pull request — is closed either way.</p>
     </div>
   </div>
 </aside>
 <div class="wrap">
   <div class="artifact-bar" id="artifactBar" hidden></div>
+  <div class="stall-bar" id="stallBar" hidden role="alert"></div>
   <div class="tabs-bar" id="tabs" hidden></div>
   <div class="stepper" id="stepper"></div>
   <div class="viewbar" id="viewbar" hidden></div>
@@ -964,10 +976,30 @@ async function tick() {
   const task = state.tasks.find(t => t.id === activeTask);
   renderUsage((state.usage || {})[activeTask], (state.orchestrators || {})[activeTask], task);
   renderArtifactBar(task);
+  renderStallBar((state.stalled || {})[activeTask]);
   renderTabs(state);
   renderStepper(task);
   renderViewBar(task);
   renderPanel(state, task);
+}
+
+// A task no session drives (GET /api/state `stalled`): its step looks in progress, or the answer
+// the user just sent looks delivered, and nothing will move until a session takes the task.
+function renderStallBar(stall) {
+  const bar = $('#stallBar');
+  bar.hidden = !stall;
+  if (!stall) return;
+  const since = stall.since ? new Date(stall.since).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '';
+  const why = stall.reason === 'answer'
+    ? `${stall.answers === 1 ? 'Your answer waits' : `${stall.answers} answers wait`} here${since ? ` since ${since}` : ''}: `
+      + 'nothing reads them until a session takes the task.'
+    : `Its session has not been heard from${since ? ` since ${since}` : ''}: the step shown as in progress is not moving.`;
+  const html = `<span class="k">No session is running this task</span><span class="why">${esc(why)}</span>`
+    + '<button type="button" id="stallOpenSession">Open session</button>';
+  if (bar.dataset.sig !== html) {
+    bar.dataset.sig = html;
+    bar.innerHTML = html;
+  }
 }
 
 // The Claude artifact of the task's mockups, once asked for: pinned to the top of the screen, so
@@ -1086,6 +1118,9 @@ function showSessionCommand(r) {
 }
 $('#usage').addEventListener('click', e => {
   if (e.target.closest('#openSession')) openSession();
+});
+$('#stallBar').addEventListener('click', e => {
+  if (e.target.closest('#stallOpenSession')) openSession();
 });
 $('#sessionCopy').addEventListener('click', async () => {
   await copyText($('#sessionCommand').textContent);
@@ -2800,28 +2835,35 @@ function renderStory(task, step) {
   loadStory();
 }
 
-// The pull request of the task on screen, as its orchestrator last reported it. The server keeps
-// the same rule (prReady): one request at a time, and none once one is open.
+// The pull request of the task on screen. The server runs the whole flow itself (pr-flow.cjs) and
+// keeps the same rule (prReady): one flow at a time, and none once a pull request is open. An
+// open pull request is the end of the task: its worktree is removed, its branch stays.
 const PR_OPEN = ['requested', 'created', 'exists'];
+const PR_DONE = ['created', 'exists'];
+const taskOver = task => !!(task && task.pr && PR_DONE.includes(task.pr.status));
 function prSectionHtml(task) {
   const pr = task.pr || null;
-  const failedTask = /^failed/i.test(String((task.summary && task.summary.finalStatus) || '').trim());
   const links = pr && (pr.urls || (pr.url ? [pr.url] : []))
     .map(u => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join('<br>');
   let status = '';
   if (pr && pr.status === 'requested') {
-    status = '<p class="pr-status muted"><span class="spinner"></span> Creating the pull request — this task\'s orchestrator commits, pushes and opens it…</p>';
-  } else if (pr && (pr.status === 'created' || pr.status === 'exists')) {
+    status = '<p class="pr-status muted"><span class="spinner"></span> Creating the pull request — the server commits, pushes and opens it, then removes the task\'s worktree…</p>';
+  } else if (taskOver(task)) {
+    const kept = /^kept/.test(pr.worktree || '');
+    const worktree = !pr.worktree ? '' : kept
+      ? `<br><span class="error">The worktree stays (${esc(pr.worktree.replace(/^kept:\s*/, ''))}): remove it by hand once that is cleared — never with --force.</span>`
+      : '<br><span class="muted">Task finished: its worktree was removed, the branch and its commits stay.</span>';
     status = `<p class="pr-status">${pr.status === 'exists' ? 'The branch already had a pull request' : 'Pull request opened'}${
-      pr.commit ? ` (commit <code>${esc(pr.commit)}</code>)` : ''}:<br>${links}</p>`;
+      pr.commit ? ` (commit <code>${esc(pr.commit)}</code>)` : ''}:<br>${links}${worktree}</p>`;
   } else if (pr && pr.status === 'failed') {
     status = `<p class="pr-status error">The pull request could not be created: ${esc(pr.reason || 'no reason given')}</p>`;
   }
   const busy = pr && PR_OPEN.includes(pr.status);
   return `<section id="pr-section"><h3>Pull request</h3>
       <p class="muted">Commits the task's staged changes with the step-1 commit message, pushes the branch and
-        opens a pull request into the branch it was started from. The server keeps running for the other tasks.${
-  failedTask ? ' This task did not finish its pipeline: the description says so.' : ''}</p>
+        opens a pull request into the branch it was started from — its description says what changed, nothing
+        about the run. That ends the task: its worktree is removed (the branch stays), and the server keeps
+        running for the other tasks.</p>
       <button id="createPr"${busy ? ' disabled' : ''}>${pr && pr.status === 'failed' ? 'Try again' : 'Create pull request'}</button>
       ${status}
     </section>`;
@@ -2853,7 +2895,7 @@ function renderSummary(task) {
       <p class="muted">A ready-to-import Mockoon environment for the feature's API,
         listening on <code>http://localhost:3000</code>.</p>
       ${hasMocks ? '<button id="showMockoon">Show Mockoon JSON</button>' : ''}
-      <button id="generateMockoon"${hasMocks ? ' class="secondary"' : ''}>${
+      <button id="generateMockoon"${hasMocks ? ' class="secondary"' : ''}${taskOver(task) ? ' disabled title="The task is finished: its pull request is open and its worktree is gone"' : ''}>${
         hasMocks ? 'Regenerate' : 'Generate Mockoon mocks'}</button>
     </section>
     ${prSectionHtml(task)}
@@ -2873,7 +2915,7 @@ function renderSummary(task) {
   $('#createPr').addEventListener('click', async () => {
     const ok = await askConfirm({
       title: 'Create pull request?',
-      text: `For ${task.branch || task.id} → ${task.base || 'its base branch'}: commit the staged changes with the step-1 commit message, push the branch and open a pull request. This task's orchestrator does it and the link appears here; the server keeps running.`,
+      text: `For ${task.branch || task.id} → ${task.base || 'its base branch'}: commit the staged changes with the step-1 commit message, push the branch and open a pull request. The server does it and the link appears here. The task is finished then: its worktree is removed, the branch and its commits stay.`,
       confirmLabel: 'Create pull request' });
     if (!ok) return;
     $('#createPr').disabled = true;
@@ -2885,25 +2927,38 @@ function renderSummary(task) {
 }
 
 // Shutting the server down ends every task's run, so it sits in the rail - reachable from any step -
-// and asks first. Each listening orchestrator hears it before the socket goes.
-$('#shutdown').addEventListener('click', async () => {
-  const running = ((lastState && lastState.tasks) || []).filter(t => t.step1Submitted && !t.summary);
+// and asks first. Each listening orchestrator hears it before the socket goes. "Close run" is the
+// same with one word more: the run is over for good, and no later start offers to resume it. A
+// plain shutdown says that by itself when nothing is in progress (the server's rule, /api/shutdown).
+async function shutDown(close) {
+  const tasks = (lastState && lastState.tasks) || [];
+  const running = tasks.filter(t => t.step1Submitted && !t.summary);
+  const creating = tasks.filter(t => t.pr && t.pr.status === 'requested');
+  if (creating.length) {
+    showSendError(`The pull request of ${creating.map(t => t.branch || t.id).join(', ')} is still being created — wait for its link, then shut down.`);
+    return;
+  }
+  const names = running.map(t => t.branch || t.id).join(', ');
   const ok = await askConfirm({
-    title: 'Shut down the server?',
-    text: `${running.length ? `Still running: ${running.map(t => t.branch || t.id).join(', ')}. Their runs stop too. ` : ''}`
+    title: close ? 'Close the run?' : 'Shut down the server?',
+    text: `${running.length ? `Still running: ${names}. Their runs stop too${close ? ', and are not offered for resume again' : ' — the next start offers to resume them'}. ` : ''}`
       + 'The stepper stops, and every task\'s E2E credentials are deleted. Staged work stays in each task\'s worktree.',
-    confirmLabel: 'Shut down server', panel: false });
+    confirmLabel: close ? 'Close run' : 'Shut down server', panel: false });
   if (!ok) return;
   serverDown = true;
   $('#shutdown').disabled = true;
+  $('#closeRun').disabled = true;
   // Ends the orchestrators' polls before the socket dies under them.
-  for (const t of (lastState && lastState.tasks) || []) {
+  for (const t of tasks) {
     try { await postJson('/api/answer', { taskId: t.id, kind: 'summary', decision: 'shutdown' }); } catch (_e) { /* gone */ }
   }
-  try { await postJson('/api/shutdown', {}); } catch (_e) { /* server exits mid-response */ }
-  $('#shutdownHint').textContent = 'Server stopped — you can close this tab.';
-  $('#panel').innerHTML = '<p class="muted">Server stopped — you can close this tab.</p>';
-});
+  try { await postJson('/api/shutdown', close ? { close: true } : {}); } catch (_e) { /* server exits mid-response */ }
+  const said = close ? 'Run closed and server stopped — you can close this tab.' : 'Server stopped — you can close this tab.';
+  $('#shutdownHint').textContent = said;
+  $('#panel').innerHTML = `<p class="muted">${said}</p>`;
+}
+$('#shutdown').addEventListener('click', () => shutDown(false));
+$('#closeRun').addEventListener('click', () => shutDown(true));
 
 // Both ways to start another task. They sit in the rail rather than in the step-1
 // panel, so they work from whatever step the open task is on — and that is also why

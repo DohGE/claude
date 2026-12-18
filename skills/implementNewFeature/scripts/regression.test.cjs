@@ -268,3 +268,40 @@ test('a backend the user said will not answer blocks nothing: the preflight is t
     { missing: () => [], reachable: async (url) => (url.includes('8096') ? 'ETIMEDOUT' : null) });
   assert.deepStrictEqual([problems, notes], [[], ['KNOWN_DOWN http://172.20.2.104:8096/version (/version will not answer, go on)']]);
 });
+
+test('specs that failed in the full run and pass alone are flaky under load: no red verdict, and the line says which', async (t) => {
+  const dir = suite(t);
+  put(dir, 'e2e/table.spec.cjs', '// spec\n');
+  const excerpt = put(dir, 'checks/e2e.errors.log', '  1) [chromium] › table.spec.cjs:12:5 › sorts rows\n    Test timeout of 30000ms exceeded.\n');
+  const runs = [];
+  const s = seams();
+  s.checks = (options) => {
+    runs.push(options);
+    if (options.only[0] !== 'e2e') return { errors: [], steps: [{ step: options.only[0], status: 'passed' }] };
+    const first = runs.filter((r) => r.only[0] === 'e2e').length === 1;
+    return { errors: [], steps: [{ step: 'e2e', status: first ? 'failed' : 'passed', errorsPath: excerpt }] };
+  };
+  const out = await regression(args(dir), s);
+  assert.deepStrictEqual(out.lines, ['UNIT_PASSED', `E2E_FLAKY ${excerpt.replace(/\\/g, '/')} (1 spec(s) failed in the full run and passed alone: table.spec.cjs)`, 'PRECOMMIT_PASSED', 'REGRESSION_GREEN']);
+  assert.deepStrictEqual(out.flaky, ['e2e']);
+  const alone = runs.filter((r) => r.only[0] === 'e2e')[1];
+  assert.match(alone.command, /--grep-invert @visual --workers=1 table\.spec\.cjs$/);
+  assert.strictEqual(alone.env.E2E_REPORT_FILE, path.join(dir, 'e2e-report-isolated.json'), 'the full suite\'s report stays');
+  assert.strictEqual(alone.outDir, path.join(dir, 'checks', 'isolated'), 'and so does its excerpt');
+});
+
+test('a spec that fails again alone is red, with the excerpt of the run that isolated it', async (t) => {
+  const dir = suite(t);
+  const excerpt = put(dir, 'checks/e2e.errors.log', '  1) [chromium] › nodes.spec.cjs:7:3 › opens the list\n');
+  const alone = path.join(dir, 'checks', 'isolated', 'e2e.errors.log');
+  const s = seams();
+  let e2eRuns = 0;
+  s.checks = (options) => {
+    if (options.only[0] !== 'e2e') return { errors: [], steps: [{ step: options.only[0], status: 'passed' }] };
+    e2eRuns++;
+    return { errors: [], steps: [{ step: 'e2e', status: 'failed', errorsPath: e2eRuns === 1 ? excerpt : alone }] };
+  };
+  const out = await regression(args(dir), s);
+  assert.deepStrictEqual([out.lines[1], out.verdict, e2eRuns], [`E2E_FAILED ${alone.replace(/\\/g, '/')}`, 'REGRESSION_RED', 2]);
+  assert.ok(!('flaky' in out));
+});

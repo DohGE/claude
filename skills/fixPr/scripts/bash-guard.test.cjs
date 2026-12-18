@@ -90,3 +90,51 @@ test('an install or an rm of node_modules/ in a fix worktree is refused; scripts
     'npm ci',
   ]) assert.strictEqual(guard.decide(command), null, command);
 });
+
+// 0.39 (2026-12): 295 shell reads in the worktrees of implementNewFeature tasks, 22 s each on
+// average (109 minutes), none of them refused - the guard knew fixPr's folders only.
+const T = 'C:/p/dpx-services-webgui-worktrees/DPXN-12090-t2';
+
+test('a task worktree of implementNewFeature is guarded like a fix worktree; another folder next to them is not', () => {
+  assert.match(guard.decide(`cat "${T}/src/a.ts"`), /Read|Grep|Glob/);
+  assert.match(guard.decide(`T="${T}"; grep -rn "foo" "$T/projects"`), /Read|Grep|Glob/);
+  assert.strictEqual(guard.rewrite(`cd "${T}" && npx jest a.spec.ts`), `(cd "${T}" && npx jest a.spec.ts)`);
+  assert.strictEqual(guard.decide(`(cd "${T}" && npm test)`), null);
+  assert.strictEqual(guard.decide(`git -C "${T}" diff | grep foo`), null);
+  for (const mine of ['C:/p/dpx-services-webgui-worktrees/my-experiment', 'C:/p/dpx-services-webgui-worktrees/feature-t2x', 'C:/p/notes-t1']) {
+    assert.strictEqual(guard.decide(`cat "${mine}/a.ts"`), null, mine);
+  }
+});
+
+test('an install in a task worktree is refused only while its node_modules is a link to the main checkout\'s', () => {
+  const asked = [];
+  const linked = (root) => { asked.push(root); return true; };
+  assert.match(guard.decide(`(cd "${T}" && npm install lodash)`, { linked }), /main checkout/);
+  assert.deepStrictEqual(asked, [T]);
+  assert.strictEqual(guard.decide(`(cd "${T}" && npm install lodash)`, { linked: () => false }), null, 'its own node_modules: the task may add a package');
+  assert.match(guard.decide(`(cd "${W}" && npm ci)`, { linked: () => false }), /main checkout/, 'a fix worktree never installs');
+});
+
+// A file changed through the shell is one the Edit tool has not seen (its next Edit is refused),
+// with the shell's line endings and quoting.
+test('a project file written through the shell is refused with the tool that writes it', () => {
+  for (const [command, tool] of [
+    [`sed -i 's/a/b/' "${W}/src/a.ts"`, /Edit tool/],
+    [`sed -i.bak -e 's/a/b/' ${T}/src/a.ts`, /Edit tool/],
+    [`perl -pi -e 's/a/b/' "${T}/src/a.ts"`, /Edit tool/],
+    [`(cd "${T}" && perl -i -pe 's/a/b/' src/a.ts)`, /Edit tool/],
+    [`cat > "${W}/src/a.ts" <<'EOF'\nexport const a = 1;\nEOF`, /Write tool/],
+    [`echo "export const a = 1;" >> "${T}/src/a.ts"`, /Write tool/],
+    [`T="${T}"; printf 'x' > "$T/src/a.ts"`, /Write tool/],
+  ]) {
+    const reason = guard.decide(command);
+    assert.ok(reason, command);
+    assert.match(reason, tool, command);
+  }
+  for (const command of [
+    `git -C "${W}" show origin/part-2:src/a.ts > "C:/c/checks/a.ts"`,
+    `git -C "${W}" diff > "C:/c/checks/fix.diff"`,
+    `node "C:/k/checks.cjs" --root="${T}" > "C:/c/gate.json" 2>&1`,
+    `git -C "${T}" commit -m "x" > "C:/c/commit.log" 2>&1; echo "exit $?"`,
+  ]) assert.strictEqual(guard.decide(command), null, command);
+});

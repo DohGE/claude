@@ -96,7 +96,7 @@ Without that tool, re-read the file or re-run the command with narrower output.
   stops claiming work, and a plan, story or mockup gate the user's feedback took off the screen
   comes back, since no revised one is coming (see "A send takes its gate off the screen").
 - Spawn sub-agents with the Agent tool in the BACKGROUND, as the type "Spawning a sub-agent" names and on the model and effort step 1 asked for (see "Model and effort"); continue an existing one with SendMessage (its context is preserved) — unless it went cold ("Talking to a running agent").
-- The pipeline NEVER commits in the target project, with one exception: the summary screen's "Create pull request", which the user presses (`references/steps/final-summary.md`, always through `finish-pr.cjs`), and the part commits of a split task (`references/steps/4-implementation.md`, "Split task"). Each task works on its own branch; stage its changes at the very end.
+- The pipeline NEVER commits in the target project, with one exception: the summary screen's "Create pull request", which the user presses and the server runs (`references/steps/final-summary.md`, always through `pr-flow.cjs`), and the part commits of a split task (`references/steps/4-implementation.md`, "Split task"). Each task works on its own branch; stage its changes at the very end.
 - Nothing the pipeline writes carries a tool's attribution: no "Generated with Claude Code" line, no `Co-Authored-By` trailer, no robot emoji footer — not in a commit, a pull request description or a comment.
 - Update the stepper before and after every phase so the browser always reflects reality.
 - Say little in the terminal, and never type out what a script can post ("What you say, and what
@@ -137,18 +137,16 @@ Then loop until the user shuts the server down:
      end your turn without a new one.
    - `ORCHESTRATOR_RUNNING <session>` — another session orchestrates T: tell the user, stop looping.
    - `SERVER_GONE`, or `TASK_GONE` (T was removed) — stop looping and end your turn. When
-     `<SESSION>/tasks/T/pr-request.json` exists, the user pressed "Create pull request" and the
-     server went down before you ran it: run that flow first (`references/steps/final-summary.md`),
-     printing what it reports instead of posting it.
+     `<SESSION>/tasks/T/pr-request.json` exists, the server went down under a pull request flow:
+     `references/steps/final-summary.md`, last paragraph.
 3. A sub-agent completion notification arrives → advance T's state machine, then back to 1. So
    does the exit of a background script a step had you start: act on its lines as its file says.
-4. `{"kind":"summary","decision":"shutdown"}` → the server is going down: remove T's worktree when
-   its pull request is open (`references/steps/final-summary.md`, point 8), then stop looping and
-   end your turn. `{"kind":"summary","decision":"create_pr"}` → the pull request flow
-   (`references/steps/final-summary.md`, "Create pull request"), then back to 1: the server stays up.
-5. T's final summary does not end the loop: its waiter (`--minutes 0`) stays armed for as long as
-   "Create pull request" or "Shut down server" can still be pressed — until `shutdown`,
-   `SERVER_GONE` or `TASK_GONE`.
+4. `{"kind":"summary","decision":"shutdown"}` → the server is going down: `final-summary.md`
+   point 9, then stop looping and end your turn. `{"kind":"summary","decision":"pr_done"}` → the
+   SERVER ran "Create pull request" itself and this is its outcome (`final-summary.md`, "Create
+   pull request"): an open pull request ENDS T — say it, arm no waiter; a failed one → back to 1.
+5. T's final summary does not end the loop: its waiter (`--minutes 0`) stays armed until T's pull
+   request is open, `shutdown`, `SERVER_GONE` or `TASK_GONE`.
 
 Answer kinds and where they belong: `step1` → step 1 (the first one starts T's pipeline, every
 later one is a revision); `answer` → the question T's agent asked; `decision` → the plan or story
@@ -212,7 +210,8 @@ of T — the models and effort directives of "Model and effort" included:
     node "<SKILL_DIR>/scripts/task-info.cjs" --port=PORT --task=T --step=N --render [--phase=<phase> [--spec=<file>]] [--language=<LANGUAGE>]
 
 → one JSON line: `out` (the brief), `model` and `effort` (the Agent tool's parameters; `""` = leave
-that one out), `errors` (not empty → do NOT spawn; fall back to point 1 below with the missing
+that one out), `subagentType` (`fallback` when your Agent tool does not list it) and `prompt` (the
+whole spawn prompt: pass it as it is — point 2), `errors` (not empty → do NOT spawn; fall back to point 1 below with the missing
 `--set`), `skipped` (the steps the user went on without) and `split` (a split task's parts and its
 `commands`; the step files say when each runs). `--phase` picks the brief of a step that is more
 than one agent — step 5: `prepare`, `author` (with `--spec`), `verify`; step 9: `regression-fix` —
@@ -229,23 +228,19 @@ included: a brief from an earlier attempt carries the settings of that attempt.
        node "<SKILL_DIR>/../../scripts/render-agent-prompt.cjs" --template="<SKILL_DIR>/references/<name>-agent.md" --out="<SESSION>/prompts/<name>.md" --set=ROOT=<…> --set=PROJECT=<…> --set=SESSION=<…> --set=TASK_ID=<…> --set=PORT=<PORT> --set=SKILL_DIR=<…> --set=LANGUAGE=<…> --set=EFFORT=<…>
 
    Some briefs take values of their own on top, each written as `--set=NAME=value` (quote the whole
-   argument when the value has spaces):
-   - the review agent (steps 6 and 9): `--set=STEP=`, `--set=STEP_NAME=`, `--set=REVIEW_SECTION=`,
-     `--set=DEFAULT_RUNS=`, `--set=REPORT_FILE=`, `--set=WALKER_FLAGS=`, `--set=FIXER_MODEL=`,
-     `--set=FIXER_EFFORT=`, `--set=FIXER_EFFORT_LEVEL=` and `--set=BASE=` — the step files list each;
-   - the validation and regression-fix agents: `--set=BASE=`, a spec author `--set=SPEC_FILE=` too;
-   - the implementation agent: `--set=BASE=` (the branch step 4 started from).
+   argument when the value has spaces): the list closes "Placeholders passed to every sub-agent".
    `<SESSION>` here is the task's own `{{SESSION}}` — the brief lands beside the artifacts of the
    task it belongs to, and the next round of the same agent replaces it. `EFFORT` is often empty:
    pass `--set=EFFORT=` and the paragraph disappears. `errors[]` non-empty → do NOT spawn: the
    message names the placeholder nobody filled, and the fix is the missing `--set`.
 
 2. **Spawn** with the Agent tool, `model` and `effort` as rendered (omit an empty one, and
-   `effort` when your Agent tool has no such parameter), `subagent_type` each when your Agent tool
-   lists it, else `general-purpose` (~37k tokens of context on every call, against ~9k):
-   `doh:pipeline-step` for the implementation and review agents (steps 4, 6, 9: sub-agents and a
-   skill); `general-purpose` for step 5's prepare and verify agents (the browser);
-   `doh:pipeline-worker` for every other agent. Prompt:
+   `effort` when your Agent tool has no such parameter), `subagent_type` the render's `subagentType`
+   when your Agent tool lists it, else its `fallback` (`general-purpose`: ~37k tokens of context on
+   every call, against ~9k) — and as the prompt the render's
+   `prompt`, verbatim. It is the pointer below, and for a browser role one line before it that has
+   the agent load the Chrome extension's tools in its first call; never compose it yourself (a
+   brief rendered by hand, point 1, is the one case you write it and name the type yourself):
 
        Your complete instructions are in the file <out>. Read it in full with the Read tool
        before doing anything else, then follow it exactly. It is already resolved: every path,
@@ -271,6 +266,16 @@ as if it were a path (the renderer refuses one that still holds a placeholder).
 | `{{PORT}}`, `{{PROJECT}}`, `{{SKILL_DIR}}` | the values from Setup (points 3 and 1) |
 | `{{EFFORT}}` | the thinking directive for THIS step, from the table in "Model and effort" — often the empty string, which makes the paragraph disappear |
 | `{{LANGUAGE}}` | the language THIS conversation is being held in, named plainly (`Polish`, `English`, …) — never a locale code, never "the user's language" left unresolved. It decides every user-facing string an agent writes: questions, reports, summaries, `currentOperation` — the conversation with the user only. Everything an agent CREATES is in English whatever it is: files and their names, `story.md`, specs, plans, mockups (screen copy, view and state names, file names, so the screenshots too), code, comments and tests; every agent brief says so. Substitute it like any other placeholder; an agent that receives it unresolved has nothing to fall back on. It is recorded once for the run (Setup, point 5) and comes back from `/api/orchestrator` as `language`: a session that resumes or attaches has no conversation to read it from, and one that guessed wrote English to a user whose briefs were rendered in Polish — YOUR messages to the user are in it too |
+
+A brief rendered by hand takes values of its own on top of these, each `--set=NAME=value`:
+
+- the review agent (steps 6 and 9): `--set=STEP=`, `--set=STEP_NAME=`, `--set=REVIEW_SECTION=`, `--set=DEFAULT_RUNS=`, `--set=REPORT_FILE=`, `--set=WALKER_FLAGS=`, `--set=FIXER_MODEL=`, `--set=FIXER_EFFORT=`, `--set=FIXER_EFFORT_LEVEL=` and `--set=BASE=` — the step files list each;
+- the validation and regression-fix agents: `--set=BASE=`, a spec author `--set=SPEC_FILE=` too, the prepare and verify agents `--set=CHROME_TOOLS=` (the `ToolSearch` query of the Chrome extension's tools; `task-info.cjs` holds it);
+- the implementation agent: `--set=BASE=` (the branch step 4 started from);
+- a helper of the implementation agent — rendered by that agent itself, through `task-info.cjs --step=4 --render --phase=helper --tasks=<N[,M…]>`, never by you: `--set=TASKS=`, `--set=TASK_SOURCE=`, `--set=READS=`, `--set=BUILDS_ON=`, `--set=RETRY=`, `--set=RESULT_FILE=`.
+
+Its agent type is then yours to name, as the render's `subagentType` otherwise does: `doh:pipeline-step` for the implementation and review agents (steps 4, 6, 9: sub-agents and a skill), `general-purpose` for step 5's prepare and verify agents (the browser), `doh:pipeline-worker` for every other agent.
+A run started with `DOH_BROWSER_AGENT=on` gives the browser roles `doh:pipeline-browser` instead: the file tools, the shell and the Chrome extension's tools alone.
 
 ## Model and effort
 
@@ -468,8 +473,8 @@ step 9, or step 5 when the final review is off).
   never type one out again yourself — it is the same text in and then out again, the out at five
   times the price, and after a resumed session you do not have it at all.
 - **A long command that needs no judgement while it runs is a script, never an agent's work**:
-  the final regression (`regression.cjs`), a split task's part gate (`verify-parts.cjs`) and its
-  pull-request flow (`finish-split-pr.cjs`). Start it with Bash `run_in_background: true` and end
+  the final regression (`regression.cjs`) and a split task's part gate (`verify-parts.cjs`) — and
+  the pull request flow, which the server starts by itself. Start it with Bash `run_in_background: true` and end
   your turn with the waiter armed. An agent waiting for a suite re-reads its whole conversation
   every few minutes; a background command costs nothing until its exit wakes you. Its lines are
   a dozen at most, each a FIXED IDENTIFIER: read them, act as the step's file says, and spawn an
@@ -486,8 +491,8 @@ step 9, or step 5 when the final review is off).
   `curl -s -X POST http://127.0.0.1:PORT/api/state -H "content-type: application/json" -d "<json>"`
   Every body MUST carry `"taskId":"<id>"`; without it the server answers 400. Fields:
   `{"taskId":"t1","step":N,"status":"waiting|in_progress|completed|failed|skipped","enabled":true|false,"progress":0-100,"currentOperation":"...","report":"...","logEntry":"...","activeStep":N,"branch":"...","root":"...","base":"...","question":{...}|null,"reviewSummary":{...}|null,"mockupReview":{...}|null,"reopenGate":true,"mockupArtifact":"<url>","chat":{"role":"agent|user","text":"..."},"mockupChat":{"role":"agent|user","text":"..."},"summary":{...},"pr":{"status":"created|exists|failed","url":"...","urls":[...],"commit":"...","reason":"..."},"language":"<LANGUAGE>"}`
-  `pr` is the outcome of the "Create pull request" flow (`final-summary.md`); the summary screen
-  shows it in place of the button. `language` is the run's, set once in Setup. `skipped` is a
+  `pr` is the outcome of the "Create pull request" flow (`final-summary.md`), which the SERVER
+  records itself — you never post it; the summary screen shows it in place of the button. `language` is the run's, set once in Setup. `skipped` is a
   status the SERVER sets when the user skips a failed step: never post it yourself.
   Several bodies in ONE tool call — a step completed and the next one started, say — go through
   `node "<SKILL_DIR>/scripts/post-state.cjs" --port PORT '<json>' '<json>'`, in order, stopping at the
@@ -624,13 +629,20 @@ never pays for the mockup protocol.
 1. `SKILL_DIR` = this skill's base directory (given in the skill header). `PROJECT` = current working directory.
    Then, in the foreground: `node "<SKILL_DIR>/scripts/resume-run.cjs" --project "<PROJECT>" --list`.
    It prints a JSON array, newest first, of the project's runs that still have work (a task whose
-   form was sent and whose final summary is not shown, state written in the last 14 days):
-   `{stamp, dir, updatedAt, serverUp, tasks: [<one line per unfinished task>]}`.
+   form was sent and whose pull request is not open, state written in the last 14 days):
+   `{stamp, dir, updatedAt, serverUp, tasks: [<one line per unfinished task>]}`. A run whose every
+   task has its pull request is over, and so is one the user closed ("Close run", a shutdown with
+   nothing in progress, `--close`): neither is listed, so neither is ever offered here.
    - `--resume` in the arguments → "Resume", with the stamp after it if one is given.
    - the array is empty → point 2.
    - otherwise ask with AskUserQuestion, in the user's language, before anything else: one option
-     per run, at most the 3 newest (label `Resume <stamp>`, description its task lines), and
-     `Start a new run`. A run → "Resume" with its stamp. A new run → point 2.
+     per run, at most the 2 newest (label `Resume <stamp>`, description its task lines — a line
+     ending in `final summary shown` is a task that only waits for its pull request),
+     `Start a new run`, and `Close <stamp> and start a new run` for the newest. A run → "Resume"
+     with its stamp. A new run → point 2. Close →
+     `node "<SKILL_DIR>/scripts/resume-run.cjs" --project "<PROJECT>" --close <stamp>` (prints
+     `{stamp, closed, serverStopped}` or `{error}`; the run is not offered again, its worktrees and
+     branches stay), then point 2.
 2. Pick the session root by whether the project already has a `.claude/` folder:
    - `PROJECT/.claude/` exists → `SESSION = <PROJECT>/.claude/doh/<yyyyMMdd-HHmmss>`, and ensure
      `<PROJECT>/.claude/doh/.gitignore` exists holding `*`, `!.gitignore`, `!instructions/` and
@@ -700,16 +712,21 @@ A run whose sessions were closed — terminals shut, the machine restarted — k
 1. Run, in the foreground: `node "<SKILL_DIR>/scripts/resume-run.cjs" --project "<PROJECT>" --resume [<stamp>]`
    (no stamp: the newest run of the list). It starts the run's server again when it is down —
    with the browser tab, and with every old orchestrator counted as gone — and opens a terminal
-   with a fresh `--attach` session for each unfinished task that has no living orchestrator,
-   except the first, which is this session's. It prints one JSON object:
-   `{stamp, sessionDir, port, restarted, self, launched: [{taskId, launched, command, cwd, error?}], running: [{taskId, status}]}`.
+   with a fresh `--attach` session for each task still in its pipeline that has no living
+   orchestrator, except the first, which is this session's. A task at its final summary gets no
+   terminal: its "Create pull request" is the server's own flow and works the moment the server is
+   up (`atSummary`; this session takes the first of them only when nothing else is left for it).
+   A stamp named outright comes back whatever its age, and though it was closed. It prints one JSON object:
+   `{stamp, sessionDir, port, restarted, self, launched: [{taskId, launched, command, cwd, error?}], running: [{taskId, status}], atSummary: [<taskId>]}`.
 2. `error` → show it and stop your turn. A taken port is no error: the server moves to the next
    free one, and `port` is the one it bound (Setup point 4).
 3. Tell the user, in one short message, in the run's language (`language` of
    `/api/orchestrator`, point 1 of "Attach"): the stepper is at `http://127.0.0.1:<port>/`; each
    `launched` task with `launched: false` comes with its `command` to run in a terminal opened in
-   its `cwd`; `running` tasks already have a session and are left alone; keep the machine awake
-   until the run ends (Setup, point 4).
+   its `cwd`; `running` tasks already have a session and are left alone; `atSummary` tasks wait on
+   their summary screen — "Create pull request" works there without a session, and "Open session"
+   in the sidebar opens one for anything else (Mockoon mocks, a fix after a red gate); keep the
+   machine awake until the run ends (Setup, point 4).
 4. `self` null → every task has a session: stop. Otherwise go on at "Attach" with `T` = `self`
    and `PORT` = `port` — never restart the server or write `models.json`: the run has both.
 
@@ -739,9 +756,11 @@ agents. Do this instead of Setup:
 3. Read T's entry of `/api/state` (its `branch` and `root` too) and go on from the first that fits:
    - a drained `step1` → `references/steps/1-requirements.md`, as for any `step1`; step 1 never sent → the event loop, where
      the form arrives as one.
-   - `<SESSION>/tasks/T/pr-request.json` exists → the "Create pull request" flow of
-     `final-summary.md`, then the event loop.
-   - a summary → `final-summary.md`, point 7.
+   - T's `pr.status` is `created` or `exists` → T is finished: say so with the link, and stop.
+   - a summary → the event loop with the waiter `--minutes 0` (`final-summary.md`, point 8): the
+     server runs "Create pull request" itself, a `requested` one included, and you hear `pr_done`.
+     When `pr-body.md` is missing in `<SESSION>/tasks/T/` (a run from an older version), write it
+     first (`final-summary.md`, point 3) — the flow takes the description from that file.
    - step 5 `waiting` while T's `activeStep` is 5 (a run from a version that queued validation) →
      step 5 from point 1.
    - a step `failed` → "Failure protocol" from point 2.
@@ -755,7 +774,11 @@ agents. Do this instead of Setup:
    - a step after 1 `in_progress` with no question or gate on screen → its agent ended with the
      session that ran it: POST `{"taskId":"T","step":N,"currentOperation":"Resuming in a new session"}`
      and re-spawn it **fresh**, as a `retry` does, with "the session orchestrating T ended" in
-     place of the failure report. Step 5 asks `validation-next.cjs` first
+     place of the failure report. When `task-info.cjs --step=N` names `step.droppedQuestion` (the
+     question about the machine the old agent had on screen), its text goes into that prompt under
+     `## The agent before you had asked the user this, and nobody answered` with one line after
+     it: "Check this first; ask it again at once if it still holds, before any other work."
+     Step 5 asks `validation-next.cjs` first
      (`references/steps/5-validation.md`, point 2) and goes on at the phase its files say; step 9
      whose review left `results/step-9.json` goes on at the regression (its file, point 3).
    Act on every other drained `ANSWER` as usual. Whatever would go to an agent of the old session

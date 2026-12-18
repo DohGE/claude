@@ -37,9 +37,14 @@ scope gate of `references/walk.md`).
 2. Step 3 has each target's files walked and every file's part written in the Step 4 format: right after Step 1 the summary's one `workflow` starts the windows of every target that has some, in the background; then this conversation walks each target without windows by the rules of `references/walk.md`.
 3. The cross-file pass follows the last file: the workflow's fresh agent for a windowed target; this conversation for a target with `crossInline` (its last bundle says so); else a fresh `doh:codereview-cross` with `target.crossBriefPath`.
 4. After the last target's cross-file pass, one `commands.assembleAll` — verbatim, in ONE Bash call — assembles every target and prints Step 5's summary between `=== PODSUMOWANIE (Step 5) ===` and `=== KONIEC PODSUMOWANIA ===` (FIXED IDENTIFIERS): that block, as it is, is your final message, and nothing else.
+   It names the report of EVERY target (and, for several, one page linking them all): a final message without one of them is cut. The line after the block, `SUMMARY_FILE <path>` (FIXED IDENTIFIER), names a file with the same text — when the block you see looks cut or folded (an output filter drops repeated lines), Read that file and print it; never run the command again for it.
    Read `references/assembly.md` only when the command exits 1 or this conversation walked a file itself: a run whose every target the workflow finished needs nothing more of it.
 
 After a compaction, this skill's hook names where the run stands and what to read again: continue from there, and never write a finished part anew.
+
+Before Step 1, two things about this conversation itself:
+- Deferred tools you may need (`SendMessage`, `TaskStop`, the headroom retrieve tool) are loaded in ONE `ToolSearch` call now (`select:SendMessage,TaskStop,mcp__headroom__headroom_retrieve`, leaving out a name your tool list lacks), never in the middle of the run: a later call puts the tool list anew into every turn after it.
+- A conversation that already holds a long session (you were compacted before, or the work so far fills well over half of the context) says so first, in Polish, in one line: the review is cheaper and safer from a fresh session (`/clear`, then the same command). Go on only if the user says so or the run was started by a pipeline.
 
 <!-- lean-mode:start (generated from shared/caveman-ultra.md) -->
 ## Lean mode: caveman ultra
@@ -122,21 +127,20 @@ With windows you do not walk the files yourself. Take the first way this session
    The result names per target `walked` (windows done) and under `windows` only the ones that are not, and at the top `next`: the assembly command, the same line as `commands.assembleAll`.
    When the notification arrives, per target: `failed` empty and `cross` is `CROSS DONE` → done; a window in `failed` → walk it yourself (Step 2 first) from its first file without a part — each bundle's `## Dalej` names what you read next — then the cross-file pass below; any other `cross` → the cross-file pass below.
    Every target done → the assembly of all of them: run `next` (run order, point 4) — no reference to read first.
-2. **The Agent tool.** Read the target's `windows` from the context file (the summary counts them) and dispatch them in order, up to `target.parallel` at once — one message with that many calls: `Agent(subagent_type: "doh:codereview-walker", description: "window <k>/<n>", model: <window.model>, effort: <window.effort>, prompt: "Read <window.brief> and follow it.")`, leaving out `model` and `effort` when the window has none.
-   An Agent tool without an `effort` parameter gets one more prompt line instead: `medium` → `Effort: medium — think before each non-trivial decision.`, `high` → `Effort: high — think hard before each non-trivial decision.`, `xhigh` and `max` → the max line of `references/effort-lines.md` in this skill's directory, read only then (the effort keywords are FIXED IDENTIFIERS, English verbatim); `low` adds nothing.
-   A walker's reply is the one line `WINDOW DONE <first>-<last>` (with ` GAPS` at its end when it left an item open for an outside file) or `WINDOW STOPPED <file>: <reason>` (FIXED IDENTIFIERS).
-   Walkers run in the background, so do NOT end your turn to wait for them: run (Bash tool) `node "<SKILL_DIR>/scripts/wait-part.cjs" --path="<lastPart>"`, the option repeated for every window still running; it waits under three minutes and prints one line per path, `PART_READY <path>` or `PART_PENDING <path>` (FIXED IDENTIFIERS), as soon as one of them is on disk.
-   A `PART_READY` window is done: dispatch the next window in its place, in the same turn, and wait again; its `WINDOW DONE` line, when it arrives later, needs nothing.
-   Every path `PART_PENDING` → run the same command again, up to six times in a row; after that end your turn and act on the walkers' replies when they arrive.
-   A turn ended while a walker runs is paid twice: whoever spawned this session is woken for nothing, and this conversation's context is re-read in full once its cache has expired.
-   Any other reply, or a refused dispatch, means that window is NOT done: walk it yourself (Step 2 first) from its first file without a part, then go on with the others.
+2. **The Agent tool.** Never Read the context file for its windows: ask the script what to send, and send it.
+   `node "<SKILL_DIR>/scripts/dispatch-plan.cjs" --context="<contextPath>"` (add `--effort-param=no` when your Agent tool has no `effort` parameter: the calls then carry their effort line in the prompt) prints one JSON object (FIXED IDENTIFIERS):
+   - `spawn` — Agent calls, every one of them in ONE message, each with exactly the fields it names (`subagent_type`, `description`, `prompt`, `run_in_background`, and `model` / `effort` only when present). The windows of every target, up to the run's lanes at once; then per target its open items (a light walker, in the foreground) and its cross-file pass (a fresh `doh:codereview-cross`).
+   - `here` — the targets without windows: walk them yourself (Step 2 first, then each one's `start`), cross-file pass included, right after sending `spawn`.
+   - `wait` — the command that waits for whatever still runs (`wait-part.cjs`, under three minutes; it prints `PART_READY <path>` / `PART_PENDING <path>`, FIXED IDENTIFIERS). Run it (Bash tool), then run `dispatch-plan.cjs` again: a finished window's lane goes to the next one. Never end your turn to wait: a turn ended while a walker runs is paid twice — whoever spawned this session is woken for nothing, and this conversation's context is re-read in full once its cache has expired. Only after six `wait` calls in a row with every path `PART_PENDING` end your turn, and ask the script again when a walker's reply arrives.
+   - `walkYourself` — what an agent left undone: a window (walk it yourself, Step 2 first, from its first file without a part; its `brief` names the files) or a cross-file pass (`cross: true`: `references/cross-file.md`, read with its `crossBundlePath`). Then ask again.
+   - `assemble` (with `state: "assemble"`) — every target is done: run it (run order, point 4).
+   A walker's reply is the one line `WINDOW DONE <first>-<last>` (with ` GAPS` at its end when it left an item open for an outside file) or `WINDOW STOPPED <file>: <reason>`; the others' are `GAPS DONE` / `GAPS STOPPED: <reason>` and `CROSS DONE` / `CROSS STOPPED: <reason>` (FIXED IDENTIFIERS). A `DONE` line needs nothing: the script reads the disk.
+   Any other reply to a window or a cross-file call, or a refused dispatch, means that work is NOT done: add `--stopped=<key>` to the next `dispatch-plan.cjs` call (the key opens that call's `description`, e.g. `1:w3`, `2:cross`), and it comes back under `walkYourself`.
 3. **No sub-agent at all** (no Workflow and no Agent tool, e.g. this session is itself a sub-agent): walk every window yourself, in order (Step 2 first), from its first file without a part.
 
 **The cross-file pass** follows the last file part of the target, every window done.
-Under the Workflow tool it already ran.
-Otherwise, with the Agent tool, the target's open items go first to a light walker: `Agent(subagent_type: "doh:codereview-walker", description: "open items", model: "sonnet", effort: "medium", prompt: "Read <target.gapsBriefPath> and follow it.")`; its reply is `GAPS DONE` or `GAPS STOPPED: <reason>` (FIXED IDENTIFIERS), either way the pass follows.
-Then the pass goes to a fresh agent like a window: `Agent(subagent_type: "doh:codereview-cross", description: "cross-file", model: <cross.model>, effort: <cross.effort>, prompt: "Read <target.crossBriefPath> and follow it.")` (leave out an empty one), then `wait-part.cjs --path="<part N+1>"` (`N` = `target.files.length`) as above; its reply is `CROSS DONE` or `CROSS STOPPED: <reason>` (FIXED IDENTIFIERS).
-A walk that ends in this conversation dispatches it the same way, in the message that writes the last part (the last bundle's `## Dalej` says so): a fresh conversation makes the pass better than the tail of a long walk.
+Under the Workflow tool it already ran; under the Agent tool `dispatch-plan.cjs` hands it out (way 2).
+A walk that ends in this conversation dispatches it itself, in the message that writes the last part (the last bundle's `## Dalej` says so): a fresh conversation makes the pass better than the tail of a long walk.
 A target with `crossInline` (four files or fewer, walked here) is no long walk: make its pass here, with the Reads its last bundle's `## Dalej` names in the message that writes the last part.
 Without the Agent tool, or when the agent stopped, make the pass yourself: `references/cross-file.md`, read with `target.crossBundlePath` (Step 2 first).
 Then the next target; after the last one, the assembly of all of them: `references/assembly.md` in this skill's directory.
@@ -151,65 +155,32 @@ After a compaction, the hook names what of them to read again.
 
 1. `SKILL_DIR` = this skill's base directory (from the skill header). `PROJECT` = the current working
    directory, unless `--project=` overrides it (point 2).
-2. Strip the flags FIRST, from the whole argument list, wherever they sit — an unstripped flag would
-   be mapped below as a branch name:
-   - `--only-md` → `OUTPUT=md`; otherwise `OUTPUT=html`.
-   - `--with-checklist` → pass it through to the context script (`target.withChecklist`).
-     The finished report then keeps every file's walked checklist and coverage marker (the HTML page's "Pokrycie checklist" section), with the full text of its rule under every checklist item; without it the report carries the findings only.
-     The review itself is the same either way: every part is still written with its checklist and checked (Step 3).
-   - `--light` → pass it through to the context script (`target.light`).
-     Every checklist leaves out the items whose fixed severity is low (the item's own `severity`, else its instruction's), so the review walks every other rule.
-     The renderer cuts every ⚪ **Low** finding from the finished report, and the HTML page shows no code snippet.
-   - `--no-static` → pass it through to the context script: no static checks, every checklist item is walked.
-   - `--static-types` → pass it through to the context script: the type-aware static checks run too (only when the reviewed revision is the working tree; adds tens of seconds).
-   - `--walker-model=<model>` → pass it through to the context script (`walker.model`, `cross.model`): the `model` every window walker and the cross-file agent are spawned with (Step 3, Windows), e.g. `opus`.
-     Without it a window walks on `sonnet` and the cross-file agent inherits this session's model; `inherit` makes the walkers inherit it too. A window made only of files whose kind declares a `walker` setting (the models kinds: `sonnet`, effort `medium`) is spawned with that one instead.
-   - `--walker-effort=<low|medium|high|xhigh|max>` → pass it through to the context script (`walker.effort`, `cross.effort`): the `effort` every walker is spawned with (Step 3, Windows).
-     Without it a window walks at `medium` and the cross-file agent inherits this session's; `inherit` makes the walkers inherit it too.
-   - `--parallel=<n>` → pass it through to the context script (`workflow.args.lanes`, `target.parallel`): how many windows are walked at once over all targets, 1-8 (default 6, and 8 for a run of 40 windows or more; never more than the run has windows).
-   - `--decisions=<file>` → pass it through to the context script (`decisionsPath`, and `target.decisionsPath` in every window's and the cross-file pass's brief): what the author of the change decided on purpose - fixPr's self-review lists the findings and comments its run applied or rejected. A finding that would undo one is not raised (`references/walk.md`, Step 3). A conversation that walks a target itself Reads the file once, with its first batch.
-   - `--inline-under=<lines>` → pass it through to the context script: a change of fewer changed lines whose walk fits one conversation makes its cross-file pass in that conversation (`crossInline`) past the four files of a plain run, while the walk leaves room for it. fixPr's self-review passes 800.
-   - `--project=<path>` → `PROJECT=<path>`. Everything is relative to it: which repository is read
-     and — in staged mode — staged, where the reports land, and which `CLAUDE.md` and
-     `.claude/doh/instructions/` bind. A caller whose work lives somewhere other than the current
-     directory — a git worktree, e.g. a parallel implementNewFeature task — MUST pass it, or the
-     review silently stages and reviews the main checkout instead of that caller's tree.
-   - `--since-last` → pass it through to the context script (`INCREMENTAL`). It reviews only the
-     files whose content moved since the previous review of that target, using the snapshot the
-     script keeps in the branch's `cache/` folder. Meant for a RE-review of a target already reviewed (the
-     implementNewFeature review step uses it for its second pass); on a first review it warns and
-     reviews everything.
-     The snapshot is written when the CONTEXT is built, before any file is analyzed — so it records
-     what the previous run was going to review, not what it finished. After a review that died
-     mid-way, `--since-last` therefore skips files nobody ever looked at, and an untouched tree comes
-     back as "nothing to review". Re-review such a target in FULL (drop the flag) rather than trusting
-     an empty incremental result.
-   - `--learn-from-prs=<n>` → before the review (or alone, with no other argument), turn what this
-     project's reviewers said on its last `<n>` closed pull requests into review rules:
-     1. `node "<SKILL_DIR>/scripts/pr-lessons.cjs" --action=history --project="<PROJECT>" --prs=<n> --out="<PROJECT>/.claude/doh/codeReview/pr-history.json"`
-        (`threads` 0 → say so in Polish and skip the rest of this point).
-     2. Render `<SKILL_DIR>/references/lessons-agent.md` with `<SKILL_DIR>/../../scripts/render-agent-prompt.cjs`
-        (`--set=HISTORY=<that json> --set=OUT=<PROJECT>/.claude/doh/codeReview/pr-lessons.json --set=PROJECT=<PROJECT>`)
-        and spawn one agent on it (foreground): `doh:pipeline-worker` when your Agent tool lists that type, else `general-purpose`; it ends with `LESSONS <count> <path>`.
-     3. `node "<SKILL_DIR>/scripts/pr-lessons.cjs" --action=list --project="<PROJECT>" --from="<that lessons json>"`:
-        show the user, in Polish, every candidate numbered, with the ones the project's rules already
-        hold (`known`) marked, and ask (AskUserQuestion: all new ones / only the numbers I type / none).
-     4. `node "<SKILL_DIR>/scripts/pr-lessons.cjs" --action=add --project="<PROJECT>" --from="<that lessons json>" [--pick=<numbers>]`
-        writes them to `.claude/doh/local/pr-lessons-<group>.md`; report the files. From then on
-        every review loads them like any project rule (`.claude/doh/local/`).
-     The fixPr skill feeds the same files after each run, from the comments its agents fixed.
-3. Map the REMAINING arguments to the context script EXACTLY like this:
-   - no arguments → `--mode=auto`
-   - the single word `staged` → `--mode=staged` (the script first runs `git add .`, so the review
-     covers every pending change — working-tree edits and untracked files staged as one set)
-   - the word `folder` followed by one path → `--mode=folder --path="<path>"` (reviews every
-     file currently in that folder of the working tree, no diff needed). The path must resolve
-     INSIDE `PROJECT`; the script refuses one that climbs out of it and points you at `--project`
-     instead, which is how you review a folder of another repository.
-   - anything else → `--mode=branches --branches="<arguments verbatim>"` (the script splits on `,` and `;`)
-4. Run (Bash tool): `node "<SKILL_DIR>/scripts/review-context.cjs" --mode=<mode> [--branches="..."] [--path="..."] --output=<OUTPUT> --project="<PROJECT>" [--since-last] [--with-checklist] [--light] [--no-static] [--static-types] [--walker-model=<model>] [--walker-effort=<effort>] [--parallel=<n>] [--decisions=<file>] [--inline-under=<lines>]`
-   `--branches` goes with `--mode=branches` and `--path` with `--mode=folder` — folder mode fails
-   with `No folder given` if the path is left off this line.
+2. Hand the arguments to the context script AS THE USER TYPED THEM — it takes the flags from wherever they sit and maps the rest to the mode (nothing: the current branch against its base; `staged`; `folder <path>`; anything else: a list of branches, split on `,` and `;`). Never strip, reorder or map them yourself: a flag left among the branches was reviewed as a branch name.
+   Only `--project=<path>` is yours: `PROJECT=<path>`, and it goes on the command line as `--project`, not inside `--args`.
+   Everything is relative to `PROJECT`: which repository is read and — in staged mode — staged, where the reports land, and which `CLAUDE.md` and `.claude/doh/instructions/` bind.
+   A caller whose work lives somewhere other than the current directory — a git worktree, e.g. a parallel implementNewFeature task — MUST pass it, or the review silently stages and reviews the main checkout instead of that caller's tree.
+   What the flags do (the script validates them; `README.md` in this skill's directory has the details):
+   - `--only-md` — a Markdown report instead of the HTML page.
+   - `--with-checklist` — the finished report keeps every file's walked checklist; the review itself is the same either way.
+   - `--light` — no rule of severity low is walked, and the report keeps no Low finding and no code snippet.
+   - `--no-static` / `--static-types` — no static checks / the type-aware ones too.
+   - `--walker-model=<model|inherit>`, `--walker-effort=<medium|high|xhigh|max|inherit>` — what every window walker and the cross-file agent are spawned with; without them a window walks on `sonnet` at `medium` and the cross-file agent inherits this session's. `low` is raised to `medium`.
+   - `--parallel=<n>` — how many windows are walked at once over all targets, 1-8.
+   - `--decisions=<file>` — what the author of the change decided on purpose; a finding that would undo one is not raised. A conversation that walks a target itself Reads the file once, with its first batch.
+   - `--inline-under=<lines>` — a change of fewer changed lines makes its cross-file pass in the conversation that walked it.
+   - `--windows=all` — every target with files gets window walkers, a lone small one too: the run of a pipeline agent that only dispatches (`references/nested-run.md`).
+   - `--since-last` — a RE-review: only the files whose content moved since the previous review of that target. A previous review that never finished is not trusted: the script reviews what that run left unreviewed and says so.
+   - `--learn-from-prs=<n>` — before the review (alone on the line: instead of it) turn what this project's reviewers said on its last `<n>` closed pull requests into review rules (point 4).
+3. Run (Bash tool): `node "<SKILL_DIR>/scripts/review-context.cjs" --project="<PROJECT>" --args="<the arguments, verbatim>"`
+   A double quote inside the arguments (a folder path with spaces) becomes a single quote, so the line stays one shell word.
+   No arguments at all: `--args=""`.
+4. The answer carries `learnFromPrs` only when `--learn-from-prs` was asked for (with `learnOnly: true` there is no review: do this point and stop):
+   1. `node "<SKILL_DIR>/scripts/pr-lessons.cjs" --action=learn --project="<PROJECT>" --prs=<learnFromPrs>` fetches the review threads and renders the lessons agent's brief on them.
+      `agentPrompt` null → no thread to learn from (or `errors`): say so in Polish and skip the rest of this point.
+   2. Spawn one agent on it (foreground): `doh:pipeline-worker` when your Agent tool lists that type, else `general-purpose`, prompt `Read <agentPrompt> and follow it.`; it ends with `LESSONS <count> <path>`.
+   3. Run the answer's `offer` command: it writes every candidate, numbered, to a file — the ones the project's rules already hold marked — with the command that adds them. Name that file in your final message. Never ask about them (AskUserQuestion) and never add one the user did not choose: only when the user answers with a wish to add them, run the command the file names (`--action=add`, with `--pick=<numbers>` for some).
+      It writes them to `.claude/doh/local/pr-lessons-<group>.md`; from then on every review loads them like any project rule.
+   The fixPr skill feeds the same files after each run, from the comments its agents fixed.
 5. Parse the JSON from stdout — the part of the context the review uses:
    - Report every `errors[]` entry to the user immediately, in Polish.
    - No targets / exit code 1 → stop after reporting the errors.

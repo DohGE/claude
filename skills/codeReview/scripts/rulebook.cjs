@@ -557,7 +557,10 @@ function parseLocalMarkdown(text, fallbackId) {
 // that every kind walks where its `applies-to` and `applies-when` let it. Its id is the front
 // matter's `id`, else the file name; `aliases` are ids it was known by before, so a kind or a
 // report still naming the old one reads as this one.
-function loadLocalInstructions(dir, warnings = []) {
+// `shared`: a folder the project names itself (`localRules` of `.claude/doh/codeReview.json`) -
+// its instruction files serve other tools too, so a file that is no rule file (no front matter,
+// no checklist) is passed over without a warning.
+function loadLocalInstructions(dir, warnings = [], { shared = false, label = 'local' } = {}) {
   let names = [];
   try {
     names = fs.readdirSync(dir).filter((name) => name.endsWith('.md') && !/^readme\.md$/i.test(name)).sort();
@@ -571,16 +574,40 @@ function loadLocalInstructions(dir, warnings = []) {
       parsed = parseLocalMarkdown(fs.readFileSync(path.join(dir, name), 'utf8'), path.basename(name, '.md').toLowerCase().replace(/[^a-z0-9-]+/g, '-'));
     } catch {}
     if (!parsed) {
-      warnings.push(`local/${name}: no front matter (--- name / applies-to ---) - skipped.`);
+      if (!shared) warnings.push(`${label}/${name}: no front matter (--- name / applies-to ---) - skipped.`);
       continue;
     }
     if (parsed.entry.items.length === 0) {
-      warnings.push(`local/${name}: no checklist item (bullets under a "## ...checklist..." or "## ...conventions..." section) - skipped.`);
+      if (!shared) warnings.push(`${label}/${name}: no checklist item (bullets under a "## ...checklist..." or "## ...conventions..." section) - skipped.`);
       continue;
     }
-    for (const problem of parsed.problems) warnings.push(`local/${name}: ${problem}`);
+    for (const problem of parsed.problems) warnings.push(`${label}/${name}: ${problem}`);
     const aliases = parsed.aliases.filter((alias) => reInstructionId.test(alias) && alias !== parsed.entry.id);
-    out.push({ ...parsed, aliases, file: path.join(dir, name), where: `local/${name}` });
+    out.push({ ...parsed, aliases, file: path.join(dir, name), where: `${label}/${name}` });
+  }
+  return out;
+}
+
+// The project's own folders of rule files, beside `.claude/doh/local/`: `.claude/doh/codeReview.json`
+// `{ "localRules": ["<folder relative to the project>", ...] }`. A project that keeps its
+// conventions in one place for every tool (`.claude/instructions/...`) copied them into
+// `.claude/doh/local/`, and the copies went stale. A folder outside the project, or one that is
+// missing, is named in a warning and skipped.
+function projectRuleDirs(project, warnings = []) {
+  let config = null;
+  try {
+    config = JSON.parse(fs.readFileSync(path.join(project, '.claude', 'doh', 'codeReview.json'), 'utf8'));
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') warnings.push(`.claude/doh/codeReview.json: ${(err && err.message) || err} - ignored.`);
+    return [];
+  }
+  const out = [];
+  for (const entry of Array.isArray(config && config.localRules) ? config.localRules : []) {
+    const dir = path.resolve(project, String(entry));
+    const rel = path.relative(project, dir);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) warnings.push(`.claude/doh/codeReview.json: localRules "${entry}" is not a folder inside the project - skipped.`);
+    else if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) warnings.push(`.claude/doh/codeReview.json: localRules "${entry}" does not exist - skipped.`);
+    else out.push({ dir, label: rel.replace(/\\/g, '/') });
   }
   return out;
 }
@@ -623,11 +650,19 @@ function absorbInstruction(defs, instruction, where, warnings) {
 // `localDir` (`.claude/doh/local/`) adds the project's Markdown rules on top of both.
 // `staticMaps`: the static-map files (or map objects), lowest priority first; default: one
 // beside each layer of `dirs` (defaultStaticMaps).
-function loadRulebook(dirs, { localDir = null, staticMaps = undefined } = {}) {
+function loadRulebook(dirs, { localDir = null, sharedDirs = [], staticMaps = undefined } = {}) {
   const warnings = [];
   const kindsByName = new Map();
   const layerDefs = [];
   const locals = localDir ? loadLocalInstructions(localDir, warnings) : [];
+  // `.claude/doh/local/` wins an id both hold: the project's own copy for doh is the deliberate one.
+  for (const shared of sharedDirs) {
+    for (const rule of loadLocalInstructions(shared.dir, warnings, { shared: true, label: shared.label })) {
+      const clash = locals.find((local) => local.entry.id === rule.entry.id);
+      if (clash) warnings.push(`${rule.where}: "${rule.entry.id}" is also ${clash.where} - that one is kept.`);
+      else locals.push(rule);
+    }
+  }
   const aliases = new Map(locals.flatMap((local) => local.aliases.map((alias) => [alias, local.entry.id])));
   (Array.isArray(dirs) ? dirs : [dirs]).forEach((dir, layer) => {
     if (!dir) return;
@@ -1155,5 +1190,5 @@ module.exports = {
   staticEngines, staticLevels, loadStaticMap, staticEntriesFor, staticEntryLabel, staticRestFor, globMatch, defaultStaticMaps,
   reInstructionId, formatItemSpec, expandAlternations, compilePattern, loadRulebook, matchKind, renderNumbered,
   severityLevels, severityRank, unverifiedReasons, fixedSeverity, lightRulebook,
-  contentGates, walkerEfforts, loadLocalInstructions, parseLocalMarkdown, appliesTo, planOf, subjectAbsent, reSpecFile,
+  contentGates, walkerEfforts, loadLocalInstructions, projectRuleDirs, parseLocalMarkdown, appliesTo, planOf, subjectAbsent, reSpecFile,
 };

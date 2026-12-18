@@ -20,6 +20,13 @@
 // Prints one line per part, then the verdict (FIXED IDENTIFIERS), and writes results/regression.json:
 //   UNIT_PASSED [<note>] | UNIT_FAILED <errorsPath or reason> | UNIT_SKIPPED <reason> | UNIT_TIMEOUT <errorsPath> (<reason>)
 //   E2E_PASSED | E2E_FAILED <errorsPath> | E2E_SKIPPED <reason> | E2E_BLOCKED <reason> | E2E_TIMEOUT <errorsPath> (<reason>)
+//   E2E_FLAKY <errorsPath> (<the specs>)   the suite was red, and every spec that failed in it (five
+//                                          at most) passed when run again alone with one worker: the
+//                                          machine's load, not the code - no fix agent, the verdict
+//                                          stays green, and the line goes into the summary. With
+//                                          tasks running side by side a suite went red on timeouts
+//                                          alone, and the fix agent sent after it raised timeouts
+//                                          and retries in specs that were never broken.
 //   MOCKS_REVERTED | MOCKS_LEFT <files>            (only when mocks were applied or found)
 //   PRECOMMIT_PASSED | PRECOMMIT_FAILED <errorsPath> | PRECOMMIT_SKIPPED <reason> | PRECOMMIT_TIMEOUT <errorsPath> (<reason>)
 //   REGRESSION_GREEN | REGRESSION_RED | REGRESSION_BLOCKED     exit 0 | 1 | 3
@@ -227,7 +234,20 @@ async function runE2e(ctx) {
     if ((result.errors || []).length) return { line: `E2E_FAILED ${first(result.errors[0])}`, red: true };
     if (step.status === 'passed') return { line: 'E2E_PASSED' };
     if (timedOut(step, 'E2E')) return timedOut(step, 'E2E');
-    if (step.status === 'failed') return { line: `E2E_FAILED ${slash(step.errorsPath || step.logPath || 'no excerpt was written')}`, red: true };
+    if (step.status === 'failed') {
+      const failed = { line: `E2E_FAILED ${slash(step.errorsPath || step.logPath || 'no excerpt was written')}`, red: true };
+      // The specs that failed run once more, alone, on the server that is still up: what the
+      // machine's load made slow passes now, and what is broken fails again with a shorter excerpt.
+      const names = partial ? [] : failedSpecsOf(step, e2eDir);
+      if (!names.length || names.length > FLAKY_RETRY_MAX) return failed;
+      const again = stepOf(checks({ root: args.root, outDir: path.join(args.taskDir, 'checks', 'isolated'), only: ['e2e'], command: `${command} --workers=1 ${names.join(' ')}`,
+        env: { ...env, E2E_REPORT_FILE: path.join(args.taskDir, 'e2e-report-isolated.json') }, authFile: fs.existsSync(authFile) ? authFile : '' }), 'e2e');
+      if (again.status === 'passed') {
+        return { line: `E2E_FLAKY ${slash(step.errorsPath || step.logPath || 'no excerpt was written')} (${names.length} spec(s) failed in the full run and passed alone: ${names.join(', ')})`, flaky: true };
+      }
+      if (again.status === 'failed' && !again.timedOut) return { line: `E2E_FAILED ${slash(again.errorsPath || again.logPath || step.errorsPath || 'no excerpt was written')}`, red: true };
+      return failed;
+    }
     return { line: `E2E_SKIPPED ${step.reason || 'the suite did not run'}`, skipped: true };
   };
   let outcome;
@@ -248,7 +268,24 @@ async function runE2e(ctx) {
     lines.push(left.length ? `MOCKS_LEFT ${left.join(', ')}` : 'MOCKS_REVERTED');
     if (left.length) outcome.red = true;
   }
-  return { lines, red: !!outcome.red, blocked: !!outcome.blocked && !outcome.red, skipped: !!outcome.skipped };
+  return { lines, red: !!outcome.red, blocked: !!outcome.blocked && !outcome.red, skipped: !!outcome.skipped, flaky: !!outcome.flaky && !outcome.red };
+}
+
+// The spec files a failed E2E step names in its excerpt (else its log), of the task's own suite.
+// More than a handful failing at once is no load: nothing is run again.
+const FLAKY_RETRY_MAX = 5;
+function failedSpecsOf(step, e2eDir) {
+  let text = '';
+  for (const file of [step.errorsPath, step.logPath]) {
+    try {
+      if (file && !text) text = fs.readFileSync(file, 'utf8');
+    } catch { /* the other one */ }
+  }
+  let own = [];
+  try {
+    own = fs.readdirSync(e2eDir).filter((n) => /\.spec\.cjs$/.test(n));
+  } catch { /* no suite */ }
+  return own.filter((name) => text.includes(name));
 }
 
 function runPrecommit(ctx) {
@@ -277,6 +314,7 @@ async function regression(args, seams = {}) {
   let red = false;
   let blocked = false;
   const skipped = [];
+  const flaky = [];
   if (args.only.includes('unit')) {
     const unit = runUnit(ctx);
     lines.push(unit.line);
@@ -294,6 +332,7 @@ async function regression(args, seams = {}) {
     e2eBlocked = !!e2e.blocked;
     blocked = blocked || e2eBlocked;
     if (e2e.skipped) skipped.push('e2e');
+    if (e2e.flaky) flaky.push('e2e');
   }
   if (args.only.includes('precommit') && !e2eBlocked) {
     const pre = runPrecommit(ctx);
@@ -304,7 +343,7 @@ async function regression(args, seams = {}) {
   }
   const verdict = red ? 'REGRESSION_RED' : blocked ? 'REGRESSION_BLOCKED' : 'REGRESSION_GREEN';
   lines.push(verdict);
-  const result = { verdict, lines, skipped, only: args.only, specs: args.specs, at: new Date().toISOString() };
+  const result = { verdict, lines, skipped, ...(flaky.length ? { flaky } : {}), only: args.only, specs: args.specs, at: new Date().toISOString() };
   try {
     const dir = path.join(args.taskDir, 'results');
     fs.mkdirSync(dir, { recursive: true });
