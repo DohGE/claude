@@ -12,25 +12,35 @@
 // summary's code-review section was pieced together from the step's log lines. Read from the
 // files, the text is the agent's own and survives the session that ran the step.
 //
-// Usage: node post-result.cjs fail    --port=<n> --task=<id> --step=<N> [--report=<text>]
-//        node post-result.cjs summary --port=<n> --task=<id> [--final-status=<text>]
+// Usage: node post-result.cjs fail      --port=<n> --task=<id> --step=<N> [--report=<text>]
+//        node post-result.cjs pr-source --port=<n> --task=<id>
+//        node post-result.cjs summary   --port=<n> --task=<id> [--final-status=<text>]
 // `fail` posts the failure-protocol body with `report` from results/step-<N>.json (`--report` when
 // the agent died without one). `summary` builds and posts the final summary and prints what the
 // terminal should say. One line first (FIXED IDENTIFIERS): `FAILURE_POSTED`, `SUMMARY_POSTED`, or
 // `POST_FAILED <reason>`; after `SUMMARY_POSTED`: `finalStatus: …`, `branch: …`, `root: …`.
+//
+// The summary is the screen "Create pull request" is on, and the server opens that pull request
+// by itself (pr-flow.cjs) - with no session to write a description when the button is pressed. So
+// the description is written BEFORE the summary: `pr-source` prints one JSON object,
+// { bodies: [{ file, summary, features }] } - the file each description goes to (`pr-body.md`,
+// and `pr-body-<n>.md` per part of a split task) and what the implementation said it built - and
+// `summary` posts nothing while `pr-body.md` is missing, empty or speaks of the run instead of
+// the change (`POST_FAILED …`, with the sentence).
 
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 
 const { postAll } = require('./post-state.cjs');
+const { pipelineNotes } = require('./create-pr.cjs');
 
 const STEP_NAMES = { 2: 'Feature Refinement', 3: 'Mockups', 4: 'Implementation', 5: 'Validation & E2E', 6: 'Code Review',
   8: 'Story Description', 9: 'Final Code Review' };
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
-  if (!['fail', 'summary'].includes(command)) throw new Error('usage: node post-result.cjs fail|summary --port=<n> --task=<id> [--step=<N>] [--report=<text>] [--final-status=<text>]');
+  if (!['fail', 'summary', 'pr-source'].includes(command)) throw new Error('usage: node post-result.cjs fail|summary|pr-source --port=<n> --task=<id> [--step=<N>] [--report=<text>] [--final-status=<text>]');
   const args = { command, port: 0, task: '', step: 0, report: '', finalStatus: '' };
   for (const arg of rest) {
     const m = arg.match(/^--([a-z-]+)=([\s\S]*)$/);
@@ -106,18 +116,56 @@ function absent(task, id) {
   return 'left no result';
 }
 
-function buildSummary({ task, resultsDir, finalStatus = '' }) {
+// What the implementation left: one result per part of a split task, in order; else a single file.
+function implementedOf(resultsDir) {
   const result = (name) => readJson(path.join(resultsDir, `${name}.json`));
-  const changes = [`Branch ${task.branch || '?'} - working directory ${task.root || '?'}`];
-  const features = [];
-  const deviations = [];
-  // A split task leaves one result per part, in order; an unsplit one a single file.
   let parts = [];
   try {
     parts = fs.readdirSync(resultsDir).map((n) => /^step-4-part-(\d+)\.json$/.exec(n)).filter(Boolean)
       .sort((a, b) => Number(a[1]) - Number(b[1])).map((m) => ({ n: Number(m[1]), r: result(`step-4-part-${m[1]}`) }));
   } catch { /* no results folder yet */ }
-  const implemented = parts.length ? parts : [{ n: 0, r: result('step-4') }];
+  return parts.length ? parts : [{ n: 0, r: result('step-4') }];
+}
+
+// What each pull request description is written from, and the file it goes to. The words are the
+// implementation agent's, in the user's language; the description is English and names no step.
+function prSource({ taskDir, resultsDir }) {
+  const file = (name) => path.join(taskDir, name).replace(/\\/g, '/');
+  const of = (r) => ({ summary: r && r.summary ? [sentence(r.summary)] : [], features: (r && Array.isArray(r.features) ? r.features : []).map(sentence) });
+  const implemented = implementedOf(resultsDir);
+  const all = implemented.map(({ r }) => of(r));
+  const bodies = [{ file: file('pr-body.md'), summary: all.flatMap((p) => p.summary), features: all.flatMap((p) => p.features) }];
+  if (implemented.some((p) => p.n)) implemented.forEach(({ n }, i) => bodies.push({ file: file(`pr-body-${n}.md`), ...all[i] }));
+  return { bodies };
+}
+
+// Why the summary may not be posted yet, '' when it may: every description on disk is there, has
+// text, and says what changed - nothing of the run that built it.
+function bodyRefusal(taskDir, finalStatus = '') {
+  let names;
+  try {
+    names = fs.readdirSync(taskDir).filter((n) => /^pr-body(?:-\d+)?\.md$/.test(n)).sort();
+  } catch {
+    names = [];
+  }
+  if (!names.includes('pr-body.md')) {
+    return `no pr-body.md: write the pull request's description to ${path.join(taskDir, 'pr-body.md').replace(/\\/g, '/')} first (final-summary.md point 3; \`post-result.cjs pr-source\` prints what it is written from)`;
+  }
+  for (const name of names) {
+    const text = fs.readFileSync(path.join(taskDir, name), 'utf8');
+    if (!text.trim()) return `${name} is empty: write the pull request's description into it`;
+    const notes = pipelineNotes(text, { finalStatus });
+    if (notes.length) return `${name} speaks of the run, not of the change - rewrite it without: ${notes.map((n) => `"${n}"`).join(' ')}`;
+  }
+  return '';
+}
+
+function buildSummary({ task, resultsDir, finalStatus = '' }) {
+  const result = (name) => readJson(path.join(resultsDir, `${name}.json`));
+  const changes = [`Branch ${task.branch || '?'} - working directory ${task.root || '?'}`];
+  const features = [];
+  const deviations = [];
+  const implemented = implementedOf(resultsDir);
   for (const { n, r } of implemented) {
     if (!r) continue;
     const prefix = n ? `Part ${n}: ` : '';
@@ -139,6 +187,11 @@ function buildSummary({ task, resultsDir, finalStatus = '' }) {
   const tests = [];
   if (validation) tests.push(validation.testsSummary, validation.unitSummary);
   else tests.push(`Validation & E2E: ${absent(task, 5)}`);
+  // Lines the environment blocked and the user went on without left the gate's number: the
+  // summary says so in its own line, so 100 % never reads as "everything was proven".
+  if (validation && Number(validation.blocked) > 0) {
+    tests.push(`Not verified - the environment blocks ${Number(validation.blocked)} requirement(s): ${String(validation.blockedSummary || 'see validation-report.md').replace(/\s+/g, ' ').trim()}`);
+  }
   if (regression && Array.isArray(regression.lines)) tests.push(`Final regression: ${regression.lines.join('; ')}`);
   if (partsGate && Array.isArray(partsGate.lines)) tests.push(`Each part on its own (lint, typecheck, unit tests, build): ${partsGate.lines.join('; ')}`);
 
@@ -171,10 +224,14 @@ async function run(args, seams = {}) {
     const sent = await post([failureBody({ task: args.task, step: args.step, report: args.report, resultsDir })]);
     return sent.code === 0 ? ['FAILURE_POSTED'] : [`POST_FAILED ${sent.out.at(-1) || 'the server refused the body'}`];
   }
+  const taskDir = path.join(where.sessionDir, 'tasks', args.task);
+  if (args.command === 'pr-source') return [JSON.stringify(prSource({ taskDir, resultsDir }))];
   const state = await get(args.port, '/api/state');
   const task = (state.tasks || []).find((t) => t.id === args.task);
   if (!task) throw new Error(`no task ${args.task} in the run`);
   const summary = buildSummary({ task, resultsDir, finalStatus: args.finalStatus });
+  const refusal = bodyRefusal(taskDir, summary.finalStatus);
+  if (refusal) return [`POST_FAILED ${refusal}`];
   const sent = await post([{ taskId: args.task, summary }]);
   if (sent.code !== 0) return [`POST_FAILED ${sent.out.at(-1) || 'the server refused the body'}`];
   return ['SUMMARY_POSTED', `finalStatus: ${summary.finalStatus}`, `branch: ${task.branch || ''}`, `root: ${task.root || ''}`];
@@ -193,4 +250,4 @@ if (require.main === module) {
   })();
 }
 
-module.exports = { parseArgs, failureBody, finalStatusOf, buildSummary, run };
+module.exports = { parseArgs, failureBody, finalStatusOf, buildSummary, prSource, bodyRefusal, run };

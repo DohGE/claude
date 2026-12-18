@@ -89,7 +89,7 @@ test('compact: names the run, where each task stands and the sections to read ag
   assert.ok(note.includes(hooks.loopCard(skillFile)[0]), 'the loop card rides along');
 });
 
-test('compact: a failed step adds the failure protocol; a shown summary the final summary and step 7', (t) => {
+test('compact: a failed step adds the failure protocol; a shown summary only the final summary\'s file', (t) => {
   const f = fixture(t, {
     tasks: [
       task('t1', 6, { 5: { status: 'failed' }, 6: { status: 'completed' } }, { summary: { files: 3 } }),
@@ -98,8 +98,45 @@ test('compact: a failed step adds the failure protocol; a shown summary the fina
   const note = noteOf(hooks.onCompact(f.input, f.env));
   assert.ok(note.includes('failed: step 5; final summary shown'), note);
   assert.ok(note.includes(`${sectionOf('Failure protocol')} (Failure protocol`), note);
-  for (const name of ['6-code-review.md', '7-mockoon.md', 'final-summary.md']) assert.ok(note.includes(stepFile(name)), `${name}: ${note}`);
+  const now = note.split('\n').find((l) => l.startsWith('- the instructions of the step each task stands at'));
+  assert.strictEqual(now, `- the instructions of the step each task stands at: Read ${stepFile('final-summary.md')}`);
+  assert.ok(note.includes(`${stepFile('7-mockoon.md')} only when the user asks for Mockoon mocks`), note);
   assert.ok(note.includes('- waiter for t1: none is listening - start one (loop card point 1) before you end this turn'), note);
+});
+
+test('compact: SKILL.md\'s sections are an index to read from on demand, never a list to read now', (t) => {
+  const f = fixture(t, { tasks: [task('t1', 4, { 4: { status: 'in_progress' } })] });
+  const note = noteOf(hooks.onCompact(f.input, f.env));
+  const line = note.split('\n').find((l) => l.startsWith('- SKILL.md came back'));
+  assert.match(line, /Do NOT read it again whole - Read one section of .*SKILL\.md when the event at hand needs it: offset \d+ limit \d+ \(/);
+  assert.ok(!/Before acting on a task, Read/.test(note), note);
+});
+
+test('compact: a session that only names a run - its state names other orchestrators - drives nothing', (t) => {
+  const own = (session) => ({ orchestrator: { session, claimedAt: '2026-10-01T12:00:00.000Z' } });
+  // 2026-12-18: a session that reviewed a run's folder was told to start a waiter for its t1.
+  const f = fixture(t, { tasks: [task('t1', 9, { 9: { status: 'completed' } }, { ...own('another-session'), summary: { finalStatus: 'Completed' } })] });
+  assert.strictEqual(hooks.onCompact(f.input, f.env), null);
+  assert.strictEqual(hooks.onResume(f.input, f.env, () => assert.fail('not this session\'s server to restart')), null);
+  fs.appendFileSync(f.input.transcript_path, `\n${JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: 1, cache_read_input_tokens: 400000 } } })}`);
+  assert.strictEqual(hooks.onStop(f.input, f.env), null, 'and earns no /compact hint as an orchestrator');
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  const down = fixture(t, { serverPid: dead, tasks: [task('t1', 4, {}, { ...own('another-session'), step1Submitted: true })] });
+  assert.strictEqual(hooks.onResume(down.input, down.env, () => assert.fail('a foreign run stays down')), null);
+  // A session continued under a new id still carries the lines of the one the state names.
+  const forked = fixture(t, { tasks: [task('t1', 4, { 4: { status: 'in_progress' } }, own('s0'))] });
+  fs.appendFileSync(forked.input.transcript_path, `\n${JSON.stringify({ type: 'user', sessionId: 's0', message: { content: 'earlier' } })}`);
+  assert.ok(noteOf(hooks.onCompact(forked.input, forked.env)).includes('- t1 on no branch yet: step 4 Implementation'));
+});
+
+test('compact: a task whose pull request is open is over - nothing is said about it', (t) => {
+  const own = { orchestrator: { session: 's1', claimedAt: '2026-10-01T12:00:00.000Z' } };
+  const done = task('t1', 9, { 9: { status: 'completed' } }, { ...own, summary: { finalStatus: 'Completed' }, pr: { status: 'created' } });
+  const f = fixture(t, { tasks: [done] });
+  assert.strictEqual(hooks.onCompact(f.input, f.env), null);
+  const two = fixture(t, { tasks: [done, task('t2', 4, { 4: { status: 'in_progress' } }, own)] });
+  const note = noteOf(hooks.onCompact(two.input, two.env));
+  assert.ok(note.includes('- t2 on no branch yet') && !note.includes('- t1 on'), note);
 });
 
 test('compact: a session hears only of the task it orchestrates', (t) => {
@@ -193,7 +230,7 @@ test('compact: the final review is a step file of its own, and the summary follo
 
 test('resume: a server that died with the session is started again, a live one is only described', (t) => {
   const dead = spawnSync(process.execPath, ['-e', '']).pid;
-  const f = fixture(t, { serverPid: dead, tasks: [task('t1', 5, { 5: { status: 'in_progress' } })] });
+  const f = fixture(t, { serverPid: dead, tasks: [task('t1', 5, { 5: { status: 'in_progress' } }, { step1Submitted: true })] });
   const started = [];
   const restart = (run) => {
     started.push(run);
@@ -207,9 +244,15 @@ test('resume: a server that died with the session is started again, a live one i
   assert.ok(note.includes('- t1 on no branch yet: step 5 Validation & E2E - in_progress'), note);
   const live = fixture(t, { tasks: [task('t1', 4)] });
   assert.ok(noteOf(hooks.onResume(live.input, live.env, () => assert.fail('a live server is never restarted'))).includes('was resumed'));
-  const finished = fixture(t, { serverPid: dead, tasks: [task('t1', 9, {}, { summary: { finalStatus: 'Completed' } })] });
+  const sent = { step1Submitted: true, summary: { finalStatus: 'Completed' } };
+  const finished = fixture(t, { serverPid: dead, tasks: [task('t1', 9, {}, { ...sent, pr: { status: 'created' } })] });
   assert.strictEqual(hooks.onResume(finished.input, finished.env, () => assert.fail('a finished run stays down')), null);
-  const failed = fixture(t, { serverPid: dead, tasks: [task('t1', 5)] });
+  // At its summary with no pull request yet: the button on that screen needs the server back.
+  const atSummary = fixture(t, { serverPid: dead, tasks: [task('t1', 9, {}, sent)] });
+  const again = [];
+  hooks.onResume(atSummary.input, atSummary.env, (run) => { again.push(run); return { ok: false, error: 'x' }; });
+  assert.strictEqual(again.length, 1, 'a task waiting for its pull request gets its server back');
+  const failed = fixture(t, { serverPid: dead, tasks: [task('t1', 5, {}, { step1Submitted: true })] });
   assert.ok(noteOf(hooks.onResume(failed.input, failed.env, () => ({ ok: false, error: 'port 9999 is already in use' }))).includes('could not be started again (port 9999 is already in use)'));
 });
 

@@ -72,3 +72,47 @@ test('a shell command is named by what it did', () => {
   assert.strictEqual(sm.shellKind('sed -n 1,5p a.ts'), 'shell read');
   assert.strictEqual(sm.shellKind('git diff | grep x'), 'git');
 });
+
+const skillUse = (id, skill) => assistant(id, usage(500, 0, 5), [[`${id}u`, 'Skill', { skill }]]);
+
+test('--since sums every session that ran a doh skill since that day, and names them', (t) => {
+  const s = session(t);
+  const projects = path.dirname(s.dir);
+  fs.appendFileSync(s.main, `${skillUse('m3', 'doh:codeReview')}\n${JSON.stringify({ type: 'user', timestamp: '2026-12-01T10:02:00.000Z', message: { content: '<command-name>/doh:fixPr</command-name>' } })}\n`);
+  // A session with no doh skill, and one that is too old: neither counts.
+  fs.writeFileSync(path.join(s.dir, '11111111-1111-4111-8111-111111111111.jsonl'), `${assistant('x1', usage(9000, 0, 9))}\n`);
+  const old = path.join(s.dir, '22222222-2222-4222-8222-222222222222.jsonl');
+  fs.writeFileSync(old, `${skillUse('o1', 'doh:restack')}\n`);
+  fs.utimesSync(old, new Date('2026-10-01T00:00:00Z'), new Date('2026-10-01T00:00:00Z'));
+  const out = sm.since({ since: '2026-11-18', projects });
+  assert.deepStrictEqual(out.sessions.map((x) => [x.session, x.skills]), [[s.id, ['codeReview', 'fixPr']]]);
+  assert.strictEqual(out.sessions[0].project, path.basename(s.dir));
+  assert.deepStrictEqual(out.totals, { sessions: 1, agents: 1, turns: 4, toolCalls: 5, input: 4, cacheRead: 33500, cacheWrite: 5100, output: 335, toolErrors: 2 });
+  assert.deepStrictEqual(out.byAgent.map((a) => [a.agent, a.agents]), [['doh:codereview-walker', 1], ['main', 1]]);
+  assert.deepStrictEqual(out.shell, { wait: 1, git: 1 });
+  assert.strictEqual(out.refusals.length, 2);
+  // One project's sessions only: the folder Claude Code keeps for that path.
+  assert.strictEqual(sm.since({ since: '2026-11-18', projects, project: 'C:\\somewhere\\else' }).sessions.length, 0);
+  assert.strictEqual(sm.projectFolder('C:\\Users\\me\\Desktop\\Projects\\my-app'), 'C--Users-me-Desktop-Projects-my-app');
+  assert.throws(() => sm.parseArgs(['--since=yesterday']), /--since takes a date/);
+  assert.strictEqual(sm.parseArgs(['--since=2026-11-18']).since, '2026-11-18');
+});
+
+test('the session-end hook leaves a doh session\'s numbers in the project, and says nothing for any other', (t) => {
+  const s = session(t);
+  const project = tempDir(t, 'session-metrics-project-');
+  const state = tempDir(t, 'session-metrics-lean-');
+  const input = { session_id: s.id, transcript_path: s.main, cwd: project };
+  assert.strictEqual(sm.sessionEnd({ input, env: { DOH_LEAN_STATE_DIR: state } }), null, 'no doh skill ran in it');
+  fs.writeFileSync(path.join(state, s.id), '');
+  assert.strictEqual(sm.sessionEnd({ input, env: { DOH_LEAN_STATE_DIR: state } }), null, 'a folder doh keeps nothing in gets no file');
+  assert.ok(!fs.existsSync(path.join(project, '.claude')));
+  fs.mkdirSync(path.join(project, '.claude', 'doh'), { recursive: true });
+  const file = sm.sessionEnd({ input, env: { DOH_LEAN_STATE_DIR: state }, now: new Date(2026, 11, 18, 9, 5) });
+  assert.strictEqual(path.relative(project, file).replace(/\\/g, '/'), `.claude/doh/metrics/20261218-0905-${s.id.slice(0, 8)}.json`);
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).totals.cacheRead, 33000);
+  assert.match(fs.readFileSync(path.join(project, '.claude', 'doh', '.gitignore'), 'utf8'), /^\*\n/, 'run artifacts stay out of git');
+  assert.strictEqual(sm.sessionEnd({ input: { ...input, session_id: '../x' }, env: { DOH_LEAN_STATE_DIR: state } }), null);
+  assert.strictEqual(sm.sessionEnd({ input: { ...input, transcript_path: path.join(project, 'gone.jsonl') }, env: { DOH_LEAN_STATE_DIR: state } }), null);
+  assert.strictEqual(sm.parseArgs(['--event=session-end']).event, 'session-end');
+});

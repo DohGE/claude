@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 'use strict';
 
-// PreToolUse hook on Bash (hooks/hooks.json): inside a fixPr or restack worktree, a shell that
-// reads files, or stays standing in the folder, is refused with the tool to use instead - and so is
-// a package-manager install or an `rm` of `node_modules/`, which go through the worktree's linked
-// node_modules into the main checkout's packages (`installs` below).
+// PreToolUse hook on Bash (hooks/hooks.json): inside a worktree doh made - fixPr's, restack's, a
+// task's of implementNewFeature - a shell that reads files, writes them, or stays standing in the
+// folder, is refused with the tool to use instead - and so is a package-manager install or an `rm`
+// of `node_modules/`, which go through the worktree's linked node_modules into the main checkout's
+// packages (`installs` below).
 //
 // The fix and conflict agents' briefs already say both, and the run of 2026-11-16 shows what the
 // words were worth: 330 Bash calls in nine agents, 23 shell reads in one of them (9 minutes, a
@@ -14,12 +15,42 @@
 // the same questions in a fraction of the time; `git -C` and a subshell `(cd … && …)` leave the
 // folder free.
 //
-// Only a command that names a fix worktree (`…-worktrees/fixpr-…`) is looked at; a reader fed by
-// a pipe (`git diff | grep x`) reads no file. Exit 2 with the reason refuses the call; anything
-// else, a command it cannot parse and a failure of its own, exits 0 - a guard never stops a session.
+// Only a command that names a doh worktree is looked at: a fix or restack worktree
+// (`…-worktrees/fixpr-…`) or a task worktree of implementNewFeature (`…-worktrees/<branch>-t<N>`),
+// whose agents made 295 shell reads of 22 s each in the runs of 0.39 with nothing to refuse them.
+// A reader fed by a pipe (`git diff | grep x`) reads no file. A project file written through the
+// shell - `sed -i`, `perl -pi`, a here-document or an `echo` redirected into the worktree - is
+// refused as well: the Edit tool has not seen what the shell wrote, and refuses its next Edit.
+// Exit 2 with the reason refuses the call; anything else, a command it cannot parse and a failure
+// of its own, exits 0 - a guard never stops a session.
 
-const worktreePath = /-worktrees[\\/]fixpr-/i;
+const fs = require('node:fs');
+const path = require('node:path');
+
+const fixWorktree = /-worktrees[\\/]fixpr-/i;
+const worktreePath = /-worktrees[\\/](?:fixpr-|[^\s"'\\/]*-t\d+(?![\w.-]))/i;
+const worktreeRoot = /(?:[A-Za-z]:)?[^\s"'=;()|&<>]*-worktrees[\\/][^\s"'\\/;()|&<>]+/;
 const readers = new Set(['cat', 'head', 'tail', 'less', 'more', 'sed', 'awk', 'grep', 'egrep', 'fgrep', 'rg', 'find', 'ls', 'wc', 'nl', 'od', 'xxd', 'strings', 'type']);
+// What prints text for a redirect to put into a file.
+const writers = new Set(['cat', 'echo', 'printf', 'tee']);
+
+// Whether the worktree's node_modules is a link (a junction on Windows) to the main checkout's.
+function linkedModules(root) {
+  const local = process.platform === 'win32' ? root.replace(/^\/([A-Za-z])\//, '$1:/') : root;
+  try {
+    return fs.lstatSync(path.join(local, 'node_modules')).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// The file a segment's `>` or `>>` writes, when it lies in the worktree: named by its path, or by
+// a variable in a command that names the worktree.
+function redirectIntoWorktree(text) {
+  const m = text.match(/(?:^|[^>&\d])>>?\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&)]+))/);
+  const target = m ? m[1] || m[2] || m[3] || '' : '';
+  return worktreePath.test(target) || /^\$\{?[A-Za-z_]/.test(target);
+}
 
 // The command's segments, each with the separator before it, split outside quotes.
 function segments(command) {
@@ -89,30 +120,40 @@ function subcommand(rest) {
   return '';
 }
 
-function decide(command) {
+function decide(command, { linked = linkedModules } = {}) {
   const text = String(command || '');
   if (!worktreePath.test(text)) return null;
+  // A fix worktree never installs; a task worktree may, once its node_modules is its own.
+  const root = (text.match(worktreeRoot) || [''])[0];
+  const installsRefused = fixWorktree.test(text) || (root && linked(root));
   for (const segment of segments(text)) {
     const subshell = segment.text.startsWith('(');
     const { word, rest } = commandWord(segment.text);
     if (word === 'cd' && !subshell) {
       const target = rest.replace(/^cd\s*/, '').trim();
       if (worktreePath.test(target) || /^"?\$\{?[A-Za-z_]/.test(target)) {
-        return 'Blocked by doh (fixPr): a `cd` into the worktree leaves this shell standing in the folder, and its removal then fails ("Permission denied", 4 of 5 folders on 2026-11-16). Use `git -C "<worktree>"`, absolute paths, or a subshell: `(cd "<worktree>" && <command>)`.';
+        return 'Blocked by doh: a `cd` into the worktree leaves this shell standing in the folder, and its removal then fails ("Permission denied", 4 of 5 folders on 2026-11-16). Use `git -C "<worktree>"`, absolute paths, or a subshell: `(cd "<worktree>" && <command>)`.';
       }
       continue;
     }
     const manager = word.replace(/\)+$/, '');
-    if (Object.prototype.hasOwnProperty.call(installs, manager) && installs[manager].test(subcommand(rest))) {
-      return `Blocked by doh (fixPr): \`${manager} ${subcommand(rest) || 'install'}\` in a fix worktree goes through its node_modules - a link to the main checkout's - and rewrites or empties the main checkout's packages (npm 10 deletes them through the link). The worktree's dependencies come from worktree.cjs; a package missing there is missing in the main checkout: name it in your result for the user, who runs the install in their own checkout.`;
+    if (installsRefused && Object.prototype.hasOwnProperty.call(installs, manager) && installs[manager].test(subcommand(rest))) {
+      return `Blocked by doh: \`${manager} ${subcommand(rest) || 'install'}\` in this worktree goes through its node_modules - a link to the main checkout's - and rewrites or empties the main checkout's packages (npm 10 deletes them through the link). The worktree's dependencies come from worktree.cjs; a package missing there is missing in the main checkout: name it in your result for the user, who runs the install in their own checkout.`;
+    }
+    // An edit in place, or text redirected into a file of the worktree.
+    if ((word === 'sed' && /(^|\s)(-[a-hj-zA-Z]*i\S*|--in-place\S*)(\s|$)/.test(rest)) || (word === 'perl' && /(^|\s)-[a-zA-Z]*i[a-zA-Z.]*(\s|$)/.test(rest))) {
+      return `Blocked by doh: \`${word}\` rewrites a file of the worktree in place. Change it with the Edit tool (Read the file or the range first): what the shell wrote the Edit tool has not seen, so its next Edit of that file is refused, and the shell's quoting and line endings go into the file.`;
+    }
+    if (redirectIntoWorktree(segment.text) && (writers.has(word) || /<</.test(text))) {
+      return 'Blocked by doh: this writes a file of the worktree through the shell (a redirect of `echo`, `printf`, `cat` or a here-document). Write it with the Write tool, or change it with the Edit tool: a here-document loses backslashes and quotes on the way, and the Edit tool refuses a file only the shell has written.';
     }
     // `rm -rf node_modules/` (a trailing slash or a glob) deletes what the link points at; `rmdir` of
     // the link, without /s, removes the link alone.
     if (word === 'rm' && /node_modules[\\/]\*?["']?(\s|\)|$)/.test(segment.text)) {
-      return 'Blocked by doh (fixPr): `rm` of `node_modules/` (a trailing slash or a glob) follows the link into the main checkout\'s packages and deletes them. Leave node_modules alone - `worktree.cjs --action=remove` unlinks it when the worktree goes.';
+      return 'Blocked by doh: `rm` of `node_modules/` (a trailing slash or a glob) follows the link into the main checkout\'s packages and deletes them. Leave node_modules alone - `worktree.cjs --action=remove` unlinks it when the worktree goes.';
     }
     if (readers.has(word) && segment.before !== '|') {
-      return `Blocked by doh (fixPr): \`${word}\` reads files of the worktree through the shell. Use the Read tool (a range with offset and limit), Grep (ripgrep: it skips the linked node_modules) or Glob instead - a shell read costs seconds, can walk node_modules for minutes, and leaves Edit refusing a file only the shell has seen. A filter on a pipe (\`git diff | grep x\`) stays allowed.`;
+      return `Blocked by doh: \`${word}\` reads files of the worktree through the shell. Use the Read tool (a range with offset and limit), Grep (ripgrep: it skips the linked node_modules) or Glob instead - a shell read costs seconds, can walk node_modules for minutes, and leaves Edit refusing a file only the shell has seen. A filter on a pipe (\`git diff | grep x\`) stays allowed.`;
     }
   }
   return null;
@@ -148,7 +189,7 @@ function main() {
               hookEventName: 'PreToolUse',
               permissionDecision: 'allow',
               updatedInput: { ...args, command: wrapped },
-              additionalContext: 'doh (fixPr): the command ran inside a subshell, `( … )`, so that no shell stays standing in the worktree - write it that way, or with `git -C`.',
+              additionalContext: 'doh: the command ran inside a subshell, `( … )`, so that no shell stays standing in the worktree - write it that way, or with `git -C`.',
             },
           }), () => process.exit(0));
           return;

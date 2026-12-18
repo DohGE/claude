@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { parseArgs, createPr, branchName } = require('./create-pr.cjs');
+const { parseArgs, createPr, branchName, withoutPipelineNotes, pipelineNotes } = require('./create-pr.cjs');
 
 const slugOf = () => ({ owner: 'acme', repo: 'app' });
 
@@ -44,4 +44,41 @@ test('a refusal says why, and a repository off GitHub is said plainly', () => {
   assert.match(createPr({ root: '.', head: 'master', base: 'origin/master', title: 't' }, { slugOf }), /its own base/);
   assert.throws(() => parseArgs(['--root=.', '--head=x', '--base=master']), /--title is required/);
   assert.strictEqual(branchName('refs/remotes/origin/develop'), 'develop');
+});
+
+test('a description says what changed: where the run stopped and what it skipped is taken out', () => {
+  const body = [
+    'The pipeline stopped at validation, so the E2E flow is unproven. Selected rows now stay selected when a filter hides them.',
+    '',
+    '- A hint shows how many selected rows are hidden.',
+    '- Validation & E2E was skipped, so nothing here was proven in the browser.',
+    '- Completed with skipped steps: Final Code Review.',
+    'The Final Code Review did not run.',
+  ].join('\n');
+  assert.strictEqual(withoutPipelineNotes(body),
+    'Selected rows now stay selected when a filter hides them.\n\n- A hint shows how many selected rows are hidden.');
+  assert.deepStrictEqual(pipelineNotes(body).length, 4);
+  assert.strictEqual(withoutPipelineNotes('Failed at Implementation. Adds the store.', {}), 'Adds the store.');
+  assert.strictEqual(withoutPipelineNotes('Stopped early. Adds the store.', { finalStatus: 'Stopped early' }), 'Adds the store.');
+});
+
+test('a description of the feature is left alone, whatever words it shares with a run', () => {
+  const body = [
+    'Rows that did not pass the filter stay selected, and a failed request shows the error alert.',
+    'Adds E2E specs for the job monitor and a code review checklist entry to the docs.',
+    'The validation of the form now runs on blur. A skipped backup job is listed with its reason.',
+    'Adds a CI pipeline stage for the storybook build.',
+  ].join('\n');
+  assert.strictEqual(withoutPipelineNotes(body), body);
+  assert.deepStrictEqual(pipelineNotes(body), []);
+});
+
+test('the request carries the description without its pipeline notes', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'create-pr-')), 'body.md');
+  fs.writeFileSync(file, 'Adds the hosts inventory. Code Review was skipped after it failed.');
+  const sent = [];
+  createPr({ root: '.', head: 'feature/x', base: 'master', title: 't', bodyFile: file },
+    { send: (root, req) => { sent.push(req); return { ok: true, status: 201, json: { html_url: 'https://github.com/acme/app/pull/8' } }; },
+      findPr: () => ({ pr: null }), slugOf });
+  assert.strictEqual(sent[0].body.body, 'Adds the hosts inventory.');
 });

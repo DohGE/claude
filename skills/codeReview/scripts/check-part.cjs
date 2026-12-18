@@ -2431,6 +2431,45 @@ function splitSharedOk(text) {
 // that item, or it belongs to another kind of file - and so is the number of such an item in a
 // range. A NARUSZENIE stays for the check: an item outside the plan that the walker saw broken
 // is a question about the plan, not a line to lose.
+// A failed gate (BRAMKA) answers every item of its instruction at once. A walker that wrote the
+// gate for some items and OK for the rest, or left items of that instruction out, got "BRAMKA
+// obok innych werdyktów" or "brak pozycji planu" and wrote the part again (the two most frequent
+// refusals left in 0.39) - although the gate line itself was right. The gate line takes every
+// plan item of the instruction and the lines beside it go. A NARUSZENIE or NIEZWERYFIKOWANE
+// beside the gate is a question about the gate itself: nothing is touched, and the check asks it.
+function closeGates(context, target, partPath, text) {
+  const m = path.basename(partPath).match(rePartName);
+  const file = (target.files || [])[(m ? Number(m[2]) : 0) - 1];
+  const plan = file ? planItems(context, file) : null;
+  if (!plan) return { text, fixes: [] };
+  const lines = String(text).split('\n');
+  const reItem = /^\s*\[(?: |x|X)\]\s+([a-z0-9][a-z0-9-]*)#([\d,#\s-]*\d)/i;
+  const wordOf = (line) => (line.match(/\s[—–-]\s*(BRAMKA|NARUSZENIE|NIEZWERYFIKOWANE|OK)\b/) || [])[1] || '';
+  const byId = new Map();
+  let inBlock = false;
+  lines.forEach((line, at) => {
+    if (render.reChecklistOpen.test(line.trim())) inBlock = true;
+    else if (inBlock && line.includes('-->')) inBlock = false;
+    const item = inBlock ? line.match(reItem) : null;
+    if (!item) return;
+    if (!byId.has(item[1])) byId.set(item[1], []);
+    byId.get(item[1]).push({ at, word: wordOf(line), numbers: render.expandItemSpec(item[2].replace(/\s+/g, '')) || [] });
+  });
+  const fixes = [];
+  const gone = new Set();
+  for (const [id, rows] of byId) {
+    const gates = rows.filter((row) => row.word === 'BRAMKA');
+    if (gates.length !== 1 || rows.some((row) => row.word !== 'BRAMKA' && row.word !== 'OK')) continue;
+    const all = [...plan].filter((address) => address.startsWith(`${id}#`)).map((address) => Number(address.split('#')[1]));
+    const gate = gates[0];
+    if (!all.length || (rows.length === 1 && all.length === gate.numbers.length && all.every((k) => gate.numbers.includes(k)))) continue;
+    lines[gate.at] = withNumbers(lines[gate.at], id, all);
+    for (const row of rows) if (row !== gate) gone.add(row.at);
+    fixes.push(`${id}: BRAMKA zamyka wszystkie pozycje instrukcji z planu pliku (${compact(all.map((k) => `${id}#${k}`))})${rows.length > 1 ? ` - usunięto ${rows.length - 1} linii z werdyktem OK obok niej` : ''}`);
+  }
+  return fixes.length ? { text: lines.filter((_, at) => !gone.has(at)).join('\n'), fixes } : { text, fixes: [] };
+}
+
 function dropUnplanned(context, target, partPath, text) {
   const m = path.basename(partPath).match(rePartName);
   const file = (target.files || [])[(m ? Number(m[2]) : 0) - 1];
@@ -2568,8 +2607,9 @@ function hookResult(input) {
   if (tool === 'Write') {
     ({ text, fixes } = normalizePart(String(args.content === undefined || args.content === null ? '' : args.content)));
     const planned = dropUnplanned(found.context, found.target, file, text);
-    const split = splitSharedOk(planned.text);
-    fixes = [...fixes, ...planned.fixes, ...split.fixes];
+    const gated = closeGates(found.context, found.target, file, planned.text);
+    const split = splitSharedOk(gated.text);
+    fixes = [...fixes, ...planned.fixes, ...gated.fixes, ...split.fixes];
     const filled = fillPart(found.context, found.target, file, split.text, readFacts(found.target));
     const folded = foldDeferrals(filled.text);
     const bound = bindViolations(folded.text);
@@ -3109,16 +3149,54 @@ function assembleAll(contextPath) {
     process.stderr.write(`Nie złożono: ${failed.map((result) => result.target.branch || result.target.reportPath).join(', ')} - popraw części, które wskazano wyżej, i uruchom to polecenie jeszcze raz (złożone cele pomija).\n`);
     return 1;
   }
-  process.stdout.write(`${runSummary(context, results, repeats)}\n`);
+  const index = writeRunIndex(results);
+  const summary = runSummary(context, results, repeats, { index });
+  process.stdout.write(`${summary}\n`);
+  // The same text in a file, named after the block: an output filter between this script and the
+  // conversation dropped lines of the block more than once (a run's final message then missed a
+  // branch's report), and running the command again loses the counts of the first run.
+  try {
+    const kept = contextPath.replace(/\.json$/i, '.summary.md');
+    fs.writeFileSync(kept, `${summary}\n`);
+    process.stdout.write(`${summaryFileLine} ${kept.replace(/\\/g, '/')}\n`);
+  } catch {}
   return 0;
+}
+
+// FIXED IDENTIFIER: the line after the summary block that names the file holding the same text.
+const summaryFileLine = 'SUMMARY_FILE';
+const escapeHtml = (text) => String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// One page linking every report of a run of several targets, in the run's folder: seven reports
+// of one run were seven paths to open one by one. Null for one target, for Markdown-only reports
+// and when the reports do not share a run folder.
+function writeRunIndex(results) {
+  const rows = results.map(({ target, stdout }) => ({
+    branch: target.branch || path.basename(target.reportPath),
+    html: target.htmlReportPath && fs.existsSync(target.htmlReportPath) ? target.htmlReportPath : null,
+    severity: (String(stdout || '').match(/^severity: (.*)$/m) || [])[1] || '',
+  }));
+  if (rows.length < 2 || rows.some((row) => !row.html)) return null;
+  const runDir = path.dirname(path.dirname(rows[0].html));
+  if (rows.some((row) => path.dirname(path.dirname(row.html)) !== runDir)) return null;
+  const items = rows.map((row) => `<li><a href="${escapeHtml(path.relative(runDir, row.html).replace(/\\/g, '/'))}">${escapeHtml(row.branch)}</a>${row.severity ? ` <small>${escapeHtml(row.severity)}</small>` : ''}</li>`);
+  const html = `<!doctype html>\n<html lang="pl"><head><meta charset="utf-8"><title>Code Review - ${escapeHtml(path.basename(runDir))}</title>\n<style>body{font:15px/1.6 system-ui,sans-serif;margin:2rem auto;max-width:60rem;padding:0 1rem}small{color:#666;margin-left:.5rem}</style></head>\n<body><h1>Code Review - ${escapeHtml(path.basename(runDir))}</h1>\n<ol>\n${items.join('\n')}\n</ol></body></html>\n`;
+  const file = path.join(runDir, 'index.html');
+  try {
+    fs.writeFileSync(file, html);
+    return file;
+  } catch {
+    return null;
+  }
 }
 
 const baseSources = { pr: (target) => `PR #${target.prNumber}`, fork: () => 'gałąź, z której wyszła', candidate: () => 'domyślna gałąź (main/master/develop/dev)' };
 
 // The Step 5 summary, in Polish, from what each assembly printed - never from the report: a
 // report without --with-checklist keeps no coverage marker.
-function runSummary(context, results, repeats = 0) {
+function runSummary(context, results, repeats = 0, { index = null } = {}) {
   const out = [summaryStart];
+  if (index) out.push(`Wszystkie raporty przebiegu: ${index.replace(/\\/g, '/')}`);
   if (repeats > 0) out.push(`Powtórzone znaleziska: ${repeats} znalezisk(o) późniejszego celu powtarza znalezisko wcześniejszego (ten sam plik, linie i reguła) - ich Problem wskazuje raport, w którym zgłoszono je pierwszy raz.`);
   for (const { target, stdout, stderr } of results) {
     const already = /jest już złożony/.test(stdout);
@@ -3164,7 +3242,7 @@ function foldWarnings(warnings) {
 }
 
 module.exports = {
-  foldWarnings, foldExplanations, foldDeferrals, bindViolations, splitSharedOk, dropUnplanned, sedAsRead, markRepeats, normalizeRuleSources, ruleSources, renderArgsOf, withDraftLines, findingBlocks, foldFindings, assembleAll, runSummary, summaryStart, summaryEnd, assemblyOutputName,
+  writeRunIndex, summaryFileLine, closeGates, foldWarnings, foldExplanations, foldDeferrals, bindViolations, splitSharedOk, dropUnplanned, sedAsRead, markRepeats, normalizeRuleSources, ruleSources, renderArgsOf, withDraftLines, findingBlocks, foldFindings, assembleAll, runSummary, summaryStart, summaryEnd, assemblyOutputName,
   checkPart, checkAssembly, findContextFor, hookResult, normalizePart, fillPart, checkQuestions, windowOf, scanPart, planItems, compact,
   rewriteCoverage, rewriteSeverities, coverageLine, draftPathOf, shellReviewRead, shellOtherRevision, shellWalkerOnly, beyondHint, pathFinder, gapsOf, gapsReplies, shellWrites, expandWord,
   promoteDraft, promoteLater, reportedState, readFacts, sameBatch, formatProblems, rePartName, noSpecConflicts,

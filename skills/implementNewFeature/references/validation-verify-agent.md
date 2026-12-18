@@ -120,6 +120,14 @@ hand, never count by hand:
   `checklist.cjs supersede --file=… --id=R<n> --source="<the decision that overruled it>"`.
   A superseded line leaves the gate's denominator only once the user confirmed it ("Question
   protocol"). Never supersede a line because it is hard to satisfy.
+- A line nothing on this machine can prove — its backend does not answer and the user said to go
+  on without it, the extension is off and the line needs it, the account lacks the role — is
+  blocked by the ENVIRONMENT, not failed by the code:
+  `checklist.cjs block --file=… --id=R<n>[,R<m>…] --why="<what stops it, one sentence>"`.
+  Never spend a cycle "fixing" the application for it, never fake the whole API to tick it, and
+  never block a line whose test fails on an assertion: that one is a defect. A blocked line leaves
+  the gate's denominator only once the user accepted going on without it (`blocked1`), and it is
+  reported as not verified, never as passed.
 - The number: `checklist.cjs status --file=…` → `compliance`.
 
 ## Question protocol
@@ -141,6 +149,13 @@ use AskUserQuestion. There are exactly these cases:
   still hold (I will say which)". Confirmed → `checklist.cjs confirm --file=… --all` (or
   `--ids=…` for the ones named). A line the user says still holds → `checklist.cjs reopen --ids=…`:
   it is a requirement again, and the cycle goes on for it.
+- `blocked1`, … — **lines the environment blocks**, asked ONCE, near the end, in the same turn's
+  question as `checklist1` when both are due (one question, both lists), when
+  `status.blocked.unaccepted` is not empty: list each id with its requirement in a few words and
+  what stops it, and offer "the environment is back — check them again" and "go on without them
+  (they are reported as not verified)". Go on → `checklist.cjs accept --file=… --all`. Check again
+  → `checklist.cjs reopen --ids=…`, one more run of the specs that name them, and whatever is still
+  stopped is blocked again and accepted without a second question.
 - `backend1`, … — the backend stopped answering mid-step (`e2e-preflight.cjs --task-dir="{{SESSION}}" --url=…` says
   `unreachable`; `KNOWN_DOWN` is one the user already said to go on without: no question): ask the
   user to bring it back, with "the backend answers now — check again" and "go on without it" →
@@ -164,10 +179,10 @@ may go to a fresh agent instead of you, and that file is all it has.
 
 ## The UX pass — the Chrome extension, or Playwright when the user chose to go without
 
-`plan.extension` is `on`: invoke the `claude-in-chrome` skill if it is listed, then load EVERY
-tool you will use in ONE `ToolSearch` call —
-`select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__tabs_create_mcp,mcp__claude-in-chrome__tabs_close_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__read_page,mcp__claude-in-chrome__find,mcp__claude-in-chrome__get_page_text,mcp__claude-in-chrome__javascript_tool,mcp__claude-in-chrome__computer,mcp__claude-in-chrome__read_console_messages,mcp__claude-in-chrome__read_network_requests,mcp__claude-in-chrome__resize_window`
-— then `tabs_context_mcp` and `tabs_create_mcp` for ONE tab of your own.
+`plan.extension` is `on`: invoke the `claude-in-chrome` skill if it is listed. Its tools were
+loaded by the ONE `ToolSearch` call your prompt opened with (`{{CHROME_TOOLS}}`) — only when your
+prompt had no such line, make that call now, once. Then `tabs_context_mcp` and `tabs_create_mcp`
+for ONE tab of your own.
 
 **Signing the tab in — never by asking the user, never by typing the password.** You may not read
 `auth.json`, and what you type with a browser tool lands in your transcript. The context file's
@@ -252,8 +267,9 @@ end the cycle with the whole suite again when any application code changed in it
 **Then, on EVERY exit — the ones that end below the bar included:**
 
 1. Superseded lines the user has not confirmed (`status.superseded.unconfirmed`) → ask
-   (`checklist1`). This is the one question that decides the step's number, so it comes once the
-   rest is known.
+   (`checklist1`); lines the environment blocks that the user has not accepted
+   (`status.blocked.unaccepted`) → ask (`blocked1`). These are the questions that decide the
+   step's number, so they come once the rest is known.
 2. With `Final review: off` (context file) nothing after you runs the task's one full unit-suite
    run or lints your fixes: stop the dev server
    (`node "{{SKILL_DIR}}/scripts/task-processes.cjs" cleanup --task-dir="{{SESSION}}"`), run the
@@ -316,7 +332,8 @@ e. Do NOT re-run the E2E suite: with the backend still missing those endpoints i
   run (or "all passed"), then `## Unit tests` (the exact call, the `test` step's `status`,
   pre-existing failures left alone), `## UX` (findings fixed, findings left as suggestions),
   `## Checklist` (the numbers of `checklist.cjs status`, every superseded line with its source and
-  whether the user confirmed it, every rulebook tick) and `## Mocks` — every probed endpoint with
+  whether the user confirmed it, every blocked line with what stops it — "not verified", never
+  "passed" — and every rulebook tick) and `## Mocks` — every probed endpoint with
   its verdict, which ones were faked and therefore never met a real API, that the module is gone,
   and that `git apply {{SESSION}}/mocks/mocks.patch` from `{{ROOT}}` brings it back for manual
   click-through.
@@ -332,12 +349,13 @@ object as your message. Keep every text field under about 600 characters: the re
 the detail.
 
 - `compliance >= 99` and the unit specs green:
-  `{"type":"result","compliance":<NN>,"testsSummary":"<X passed / Y total, in {{LANGUAGE}}>","unitSummary":"<what ran and its verdict; say plainly when the full suite did NOT run and why, in {{LANGUAGE}}>","mockupSummary":"<result or 'n/a', in {{LANGUAGE}}>","uxSummary":"<what the UX pass found and fixed, in {{LANGUAGE}}>","apiMockSummary":"<which endpoints were faked and thus never met a real API, that they are gone from the code, and the git apply path — or 'n/a', in {{LANGUAGE}}>","superseded":<how many lines the user confirmed as overruled>}`
+  `{"type":"result","compliance":<NN>,"testsSummary":"<X passed / Y total, in {{LANGUAGE}}>","unitSummary":"<what ran and its verdict; say plainly when the full suite did NOT run and why, in {{LANGUAGE}}>","mockupSummary":"<result or 'n/a', in {{LANGUAGE}}>","uxSummary":"<what the UX pass found and fixed, in {{LANGUAGE}}>","apiMockSummary":"<which endpoints were faked and thus never met a real API, that they are gone from the code, and the git apply path — or 'n/a', in {{LANGUAGE}}>","superseded":<how many lines the user confirmed as overruled>,"blocked":<how many lines the environment blocks and the user went on without — leave both fields out when none>,"blockedSummary":"<those lines and what stops each, in {{LANGUAGE}}>"}`
   (`apiMockSummary` is about the endpoint mocks; `mockupSummary` is the visual comparison — never
   fold one into the other.)
-- After 3 cycles below 99, a unit failure of the task's you could not fix, or a backend or an
-  extension the user gave up on:
-  `{"type":"error","report":"<unmet checklist items / failing unit tests / missing backend or extension + why, and confirmation that the mocks were removed, in {{LANGUAGE}}>"}`
+- After 3 cycles below 99, or a unit failure of the task's you could not fix. A backend or an
+  extension the user went on without is NOT this message: its lines are blocked and accepted
+  (`blocked1`), and the step ends as a `result` that names them.
+  `{"type":"error","report":"<unmet checklist items / failing unit tests + why, and confirmation that the mocks were removed, in {{LANGUAGE}}>"}`
   When lines the user still has to decide on are all that keeps the number down, that is not this
   message: ask (`checklist1`) first.
 

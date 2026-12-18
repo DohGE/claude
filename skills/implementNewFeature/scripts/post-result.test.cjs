@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { parseArgs, failureBody, finalStatusOf, buildSummary, run } = require('./post-result.cjs');
+const { parseArgs, failureBody, finalStatusOf, buildSummary, prSource, bodyRefusal, run } = require('./post-result.cjs');
 const { createApp } = require('./server.cjs');
 
 function resultsDir(t, files = {}) {
@@ -105,6 +105,12 @@ test('against the stepper: the failure and the summary land on the task', async 
   fs.writeFileSync(path.join(results, 'step-5.json'), JSON.stringify(VALIDATION));
   await fetch(`http://127.0.0.1:${port}/api/state`, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ taskId: 't1', step: 5, status: 'completed', branch: 'DPXN-1' }) });
+  // The summary is where "Create pull request" appears, and the server opens it with no session
+  // behind it: the description has to be on disk by then.
+  const early = await run({ command: 'summary', port, task: 't1', step: 0, report: '', finalStatus: '' });
+  assert.match(early[0], /^POST_FAILED no pr-body\.md/);
+  assert.strictEqual((await state()).summary, null);
+  fs.writeFileSync(path.join(session, 'tasks', 't1', 'pr-body.md'), 'Adds a Status column to the nodes list.');
   const lines = await run({ command: 'summary', port, task: 't1', step: 0, report: '', finalStatus: '' });
   assert.deepStrictEqual(lines.slice(0, 3), ['SUMMARY_POSTED', 'finalStatus: Completed', 'branch: DPXN-1']);
   now = await state();
@@ -112,9 +118,47 @@ test('against the stepper: the failure and the summary land on the task', async 
   assert.match((await run({ command: 'fail', port, task: 't9', step: 5, report: 'x', finalStatus: '' }).catch((e) => [e.message]))[0], /unknown task/);
 });
 
+test('the description is written from what the implementation left: one per part of a split task', (t) => {
+  const dir = resultsDir(t, { 'step-4': { summary: 'Lista węzłów ma kolumnę Status.', features: ['Status skanu na liście'], deviations: ['x'] } });
+  assert.deepStrictEqual(prSource({ taskDir: path.dirname(dir), resultsDir: dir }), { bodies: [
+    { file: path.join(path.dirname(dir), 'pr-body.md').replace(/\\/g, '/'), summary: ['Lista węzłów ma kolumnę Status.'], features: ['Status skanu na liście'] }] });
+  const split = resultsDir(t, { 'step-4-part-1': { summary: 'Store', features: ['a'] }, 'step-4-part-2': { summary: 'List', features: ['b'] } });
+  const out = prSource({ taskDir: path.dirname(split), resultsDir: split });
+  assert.deepStrictEqual(out.bodies.map((b) => path.basename(b.file)), ['pr-body.md', 'pr-body-1.md', 'pr-body-2.md']);
+  assert.deepStrictEqual(out.bodies[0], { file: out.bodies[0].file, summary: ['Store', 'List'], features: ['a', 'b'] });
+  assert.deepStrictEqual(out.bodies[2].features, ['b']);
+});
+
+test('a description that is missing, empty or speaks of the run keeps the summary from being posted', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'post-result-body-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.match(bodyRefusal(dir), /^no pr-body\.md: write the pull request's description/);
+  fs.writeFileSync(path.join(dir, 'pr-body.md'), '  \n');
+  assert.match(bodyRefusal(dir), /^pr-body\.md is empty/);
+  fs.writeFileSync(path.join(dir, 'pr-body.md'), 'Adds the store. Validation & E2E was skipped, so the flow is unproven.');
+  assert.strictEqual(bodyRefusal(dir), 'pr-body.md speaks of the run, not of the change - rewrite it without: "Validation & E2E was skipped, so the flow is unproven."');
+  fs.writeFileSync(path.join(dir, 'pr-body.md'), 'Adds the store.');
+  assert.strictEqual(bodyRefusal(dir), '');
+  fs.writeFileSync(path.join(dir, 'pr-body-2.md'), 'Failed at Code Review. The list.');
+  assert.match(bodyRefusal(dir), /^pr-body-2\.md speaks of the run/);
+});
+
 test('parseArgs names what each command needs', () => {
+  assert.deepStrictEqual(parseArgs(['pr-source', '--port=9999', '--task=t1']).command, 'pr-source');
   assert.deepStrictEqual(parseArgs(['summary', '--port=9999', '--task=t1']).finalStatus, '');
   assert.throws(() => parseArgs(['fail', '--port=9999', '--task=t1']), /fail needs --step/);
   assert.throws(() => parseArgs(['complete', '--port=9999', '--task=t1']), /usage/);
   assert.throws(() => parseArgs(['summary', '--task=t1']), /--port/);
+});
+
+test('what the environment blocked is in the summary as not verified, and a flaky E2E suite is named', (t) => {
+  const dir = resultsDir(t, {
+    'step-5': { ...VALIDATION, compliance: 100, blocked: 2, blockedSummary: 'R7, R9: the licence backend does not answer' },
+    regression: { verdict: 'REGRESSION_GREEN', flaky: ['e2e'], lines: ['UNIT_PASSED', 'E2E_FLAKY /c/e2e.errors.log (1 spec(s) failed in the full run and passed alone: table.spec.cjs)', 'REGRESSION_GREEN'] },
+  });
+  const tests = buildSummary({ task: task(), resultsDir: dir }).tests.split('\n');
+  assert.ok(tests.includes('Not verified - the environment blocks 2 requirement(s): R7, R9: the licence backend does not answer'));
+  assert.ok(tests.some((line) => line.startsWith('Final regression: UNIT_PASSED; E2E_FLAKY ')));
+  const none = resultsDir(t, { 'step-5': VALIDATION });
+  assert.ok(!/Not verified/.test(buildSummary({ task: task(), resultsDir: none }).tests));
 });

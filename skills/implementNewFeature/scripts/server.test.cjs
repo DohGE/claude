@@ -2335,7 +2335,140 @@ test('the base a task starts from is kept for its pull request', async t => {
   assert.strictEqual((await task0(base)).base, 'master');
 });
 
-test('Create pull request asks the task\'s own orchestrator, leaves a request file, and takes its report back', async t => {
+const until = async (check, ms = 2000) => {
+  for (const end = Date.now() + ms; Date.now() < end;) {
+    const value = await check();
+    if (value) return value;
+    await new Promise(r => setTimeout(r, 10));
+  }
+  return assert.fail('the condition never came true');
+};
+
+test('Create pull request is the server\'s own flow: it starts it, watches it and takes its result', async t => {
+  const dir = tmpDir();
+  const started = [];
+  let result = null;
+  const app = createApp(dir, { prPollMs: 10, startPrFlow: o => { started.push(o); return { pid: 1 }; }, settlePrFlow: () => result });
+  const base = await listen(app);
+  t.after(() => app.server.close());
+  const ask = () => post(base, '/api/answer', { taskId: 't1', kind: 'summary', decision: 'create_pr' });
+  await step1(base, {});
+  assert.strictEqual((await (await fetch(`${base}/api/answer?taskId=t1`)).json()).answer.kind, 'step1');
+  await postState(base, { branch: 'feature/x', base: 'master', root: '/w/x', summary: { finalStatus: 'Completed' } });
+  assert.strictEqual((await ask()).status, 200);
+  assert.deepStrictEqual(started, [{ taskDir: path.join(dir, 'tasks', 't1') }]);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'tasks', 't1', 'pr-request.json'), 'utf8')).project, path.resolve(process.cwd()));
+  assert.strictEqual((await task0(base)).pr.status, 'requested');
+  assert.strictEqual((await ask()).status, 409, 'one flow at a time');
+  // No session is asked to do it: the queue of the task's orchestrator stays empty until the flow ended.
+  assert.strictEqual((await (await fetch(`${base}/api/answer?taskId=t1`)).json()).answer, null);
+
+  result = { status: 'failed', reason: 'pre-commit: 12:3 error Unexpected any', requestedAt: 'x', finishedAt: 'y' };
+  const failed = await until(async () => { const pr = (await task0(base)).pr; return pr.status === 'failed' && pr; });
+  assert.strictEqual(failed.reason, 'pre-commit: 12:3 error Unexpected any');
+  const heard = (await (await fetch(`${base}/api/answer?taskId=t1`)).json()).answer;
+  assert.deepStrictEqual({ ...heard, pr: heard.pr.status }, { kind: 'summary', decision: 'pr_done', taskId: 't1', pr: 'failed' });
+  assert.strictEqual((await getState(base)).finishedAt, undefined);
+
+  result = null;
+  assert.strictEqual((await ask()).status, 200, 'a failed attempt may be asked again');
+  assert.strictEqual(started.length, 2);
+  result = { status: 'created', url: 'https://github.com/o/r/pull/7', urls: ['https://github.com/o/r/pull/7'], commit: 'abc1234', worktree: 'removed' };
+  const pr = await until(async () => { const now = (await task0(base)).pr; return now.status === 'created' && now; });
+  assert.deepStrictEqual({ ...pr, at: undefined },
+    { status: 'created', url: 'https://github.com/o/r/pull/7', urls: ['https://github.com/o/r/pull/7'], commit: 'abc1234', worktree: 'removed', at: undefined });
+  // The pull request is the end of the task - and of the run, its only task.
+  const state = await getState(base);
+  assert.ok(state.tasks[0].finishedAt);
+  assert.ok(state.finishedAt);
+  assert.strictEqual((await ask()).status, 409, 'an open pull request is not opened twice');
+});
+
+test('a run is over only while every task that was sent has its pull request', async t => {
+  const app = createApp(tmpDir());
+  const base = await listen(app);
+  t.after(() => app.server.close());
+  await step1(base, {});
+  await postState(base, { summary: { finalStatus: 'Completed' }, pr: { status: 'exists', url: 'https://github.com/o/r/pull/7' } });
+  assert.ok((await getState(base)).finishedAt, 'its only sent task has a pull request');
+  const { id } = await (await post(base, '/api/tasks', {})).json();
+  assert.ok((await getState(base)).finishedAt, 'a form nobody sent yet changes nothing');
+  await post(base, '/api/answer', { taskId: id, kind: 'step1', description: 'another feature', branch: 'feature/second' });
+  const state = await getState(base);
+  assert.strictEqual(state.finishedAt, undefined, 'a task sent into a finished run opens it again');
+  assert.ok(state.tasks[0].finishedAt);
+});
+
+test('a requested pull request whose flow died with its server frees the button at the next start', async t => {
+  const dir = tmpDir();
+  const first = createApp(dir);
+  const base = await listen(first);
+  await postState(base, { branch: 'feature/x', root: '/w/x', summary: { finalStatus: 'Completed' } });
+  await post(base, '/api/answer', { taskId: 't1', kind: 'summary', decision: 'create_pr' });
+  assert.strictEqual((await task0(base)).pr.status, 'requested');
+  await new Promise(r => first.server.close(r));
+  // The one task this happened to sat on "Creating the pull request" from 2026-12-17 on.
+  const second = createApp(dir);
+  const again = await listen(second);
+  t.after(() => second.server.close());
+  const pr = (await task0(again)).pr;
+  assert.strictEqual(pr.status, 'failed');
+  assert.match(pr.reason, /interrupted.*Try again/);
+  assert.strictEqual((await post(again, '/api/answer', { taskId: 't1', kind: 'summary', decision: 'create_pr' })).status, 200);
+});
+
+test('a flow that outlived its server is taken up by the next one', async t => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'tasks', 't1'), { recursive: true });
+  const first = createApp(dir);
+  const base = await listen(first);
+  await postState(base, { branch: 'feature/x', root: '/w/x', summary: { finalStatus: 'Completed' } });
+  await post(base, '/api/answer', { taskId: 't1', kind: 'summary', decision: 'create_pr' });
+  await new Promise(r => first.server.close(r));
+  let result = null;
+  const second = createApp(dir, { prPollMs: 10, settlePrFlow: () => result });
+  const again = await listen(second);
+  t.after(() => second.server.close());
+  assert.strictEqual((await task0(again)).pr.status, 'requested', 'still running: it is watched, not failed');
+  result = { status: 'exists', url: 'https://github.com/o/r/pull/9', worktree: 'kept: git refused' };
+  const pr = await until(async () => { const now = (await task0(again)).pr; return now.status === 'exists' && now; });
+  assert.strictEqual(pr.worktree, 'kept: git refused');
+});
+
+test('Shut down closes a run with nothing in progress; one with work in progress only when asked to', async t => {
+  const closedAt = async (prepare, body) => {
+    const dir = tmpDir();
+    const app = createApp(dir);
+    const base = await listen(app);
+    await prepare(base);
+    await post(base, '/api/shutdown', body);
+    await new Promise(r => setTimeout(r, 50));
+    const file = path.join(dir, 'pipeline-state.json');
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).closedAt : undefined;
+  };
+  const atSummary = async base => { await step1(base, {}); await postState(base, { summary: { finalStatus: 'Completed' } }); };
+  const midway = async base => { await step1(base, {}); await postState(base, { step: 4, status: 'in_progress' }); };
+  assert.ok(await closedAt(atSummary, {}), 'every sent task stands at its summary');
+  assert.strictEqual(await closedAt(midway, {}), undefined, 'a run shut down mid-way is resumed later');
+  assert.ok(await closedAt(midway, { close: true }), 'unless the user closed it');
+  assert.strictEqual(await closedAt(async () => {}, {}), undefined, 'nothing was sent: nothing to close');
+});
+
+test('a server started on a closed run opens it again', async t => {
+  const dir = tmpDir();
+  const first = createApp(dir);
+  const base = await listen(first);
+  await step1(base, {});
+  await post(base, '/api/shutdown', { close: true });
+  await new Promise(r => setTimeout(r, 50));
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'pipeline-state.json'), 'utf8')).closedAt);
+  const second = createApp(dir);
+  t.after(() => second.server.close());
+  assert.strictEqual(second.getState().closedAt, undefined);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'pipeline-state.json'), 'utf8')).closedAt, undefined);
+});
+
+test('Create pull request leaves a request file for the task on screen, and takes a report back', async t => {
   const dir = tmpDir();
   const app = createApp(dir);
   const base = await listen(app);
@@ -2349,15 +2482,12 @@ test('Create pull request asks the task\'s own orchestrator, leaves a request fi
   assert.deepStrictEqual(await (await ask('t1')).json(), { ok: true, tasks: ['t1'] });
   const request = JSON.parse(fs.readFileSync(path.join(dir, 'tasks', 't1', 'pr-request.json'), 'utf8'));
   assert.deepStrictEqual({ ...request, requestedAt: undefined },
-    { requestedAt: undefined, taskId: 't1', branch: 'feature/x', base: 'master', root: '/w/x', commitMessage: 'feat: hosts',
-      finalStatus: 'Completed', taskSplit: '1. model\n2. UI', splitBranch: 'feature/x' });
+    { requestedAt: undefined, taskId: 't1', branch: 'feature/x', base: 'master', root: '/w/x', project: path.resolve(process.cwd()),
+      commitMessage: 'feat: hosts', finalStatus: 'Completed', taskSplit: '1. model\n2. UI', splitBranch: 'feature/x' });
   assert.ok(!fs.existsSync(path.join(dir, 'tasks', 't2', 'pr-request.json')), 'only the task on screen');
-  assert.deepStrictEqual(await (await fetch(`${base}/api/answer?taskId=t1`)).json(),
-    { answer: { kind: 'summary', decision: 'create_pr', taskId: 't1' } });
-  assert.strictEqual((await (await fetch(`${base}/api/answer?taskId=t2`)).json()).answer, null, 'no other task hears it');
   assert.strictEqual((await task0(base)).pr.status, 'requested');
   assert.strictEqual((await ask('t1')).status, 409, 'one request at a time');
-  // The server stays up: the orchestrator reports the outcome back.
+  // The server stays up; a flow run by hand (pr-flow.cjs --port) reports the outcome back.
   assert.strictEqual((await postState(base, { pr: { status: 'opened' } })).status, 400, 'only the statuses the flow knows');
   assert.strictEqual((await postState(base, { pr: { status: 'failed', reason: 'push refused' } })).status, 200);
   assert.deepStrictEqual(await (await ask('t1')).json(), { ok: true, tasks: ['t1'] }, 'a failed attempt may be asked again');
@@ -2376,7 +2506,7 @@ test('a failed task can still get its pull request', async t => {
   await postState(base, { branch: 'feature/y', root: '/w/y', summary: { finalStatus: 'Failed at Validation & E2E' } });
   assert.strictEqual((await post(base, '/api/answer', { taskId: 't1', kind: 'summary', decision: 'create_pr' })).status, 200);
   const request = JSON.parse(fs.readFileSync(path.join(dir, 'tasks', 't1', 'pr-request.json'), 'utf8'));
-  assert.strictEqual(request.finalStatus, 'Failed at Validation & E2E', 'the orchestrator says so in the description');
+  assert.strictEqual(request.finalStatus, 'Failed at Validation & E2E');
 });
 
 test('the dark mockup twins are on unless switched off, and switching them repeats only the mockups', async t => {
@@ -2586,11 +2716,14 @@ test('a resumed run drops the questions about the machine its dead agents asked,
   assert.strictEqual(task.question, null);
   assert.match(stepOf(task, 5).log.at(-1).text, /Question chrome1 dropped on resume/);
   assert.equal(stepOf(task, 5).currentOperation, 'Resuming in a new session');
+  assert.deepStrictEqual(stepOf(task, 5).droppedQuestion, { id: 'chrome1', text: 'Sign in in the tab I opened', options: ['done'] },
+    'what the agent that takes the step over checks first');
   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dropped, 'pipeline-state.json'), 'utf8')).tasks[0].question, null,
     'and it does not come back from the file');
   // A restart with the sessions alive leaves the question to the agent that still waits on it.
   task = await open(await seed(chrome), {});
   assert.equal(task.question.id, 'chrome1');
+  assert.strictEqual(stepOf(task, 5).droppedQuestion, undefined);
   // What the user answers about the feature is worth keeping for the fresh agent.
   task = await open(await seed({ id: 'q3', text: 'Which endpoint lists the nodes?' }), { orphaned: true });
   assert.equal(task.question.id, 'q3');
@@ -2611,4 +2744,29 @@ test('the language of the run is kept for the sessions that attach to it later',
   const baseAgain = await listen(again);
   t.after(() => again.server.close());
   assert.equal((await (await fetch(`${baseAgain}/api/orchestrator?taskId=t1`)).json()).language, 'Polish', 'a restart keeps it');
+});
+
+test('a task nobody drives says so: work with no session behind it, then an answer that waits for one', async t => {
+  const dir = tmpDir();
+  const app1 = createApp(dir, { starterSession: null });
+  const base1 = await listen(app1);
+  t.after(() => app1.server.close(() => {}));
+  await fetch(`${base1}/api/answer?taskId=t1&session=old1`);
+  await step1(base1, {});
+  await fetch(`${base1}/api/answer?taskId=t1&session=old1`);   // the form is taken
+  await postState(base1, { step: 4, status: 'in_progress', activeStep: 4 });
+  assert.deepStrictEqual((await getState(base1)).stalled, {}, 'a session that works is no stall');
+  await new Promise(r => app1.server.close(r));
+
+  const app = createApp(dir, { starterSession: null, orphaned: true, stallAnswerMs: 0 });
+  const base = await listen(app);
+  t.after(() => app.server.close());
+  let stalled = (await getState(base)).stalled;
+  assert.deepStrictEqual([stalled.t1.reason, stalled.t1.answers], ['work', 0]);
+  await post(base, '/api/answer', { taskId: 't1', kind: 'message', step: 4, text: 'use the new endpoint' });
+  stalled = (await getState(base)).stalled;
+  assert.deepStrictEqual([stalled.t1.reason, stalled.t1.answers, /^\d{4}-/.test(stalled.t1.since)], ['answer', 1, true]);
+  // A session that takes the task takes the answer, and the stall is over.
+  assert.equal((await (await fetch(`${base}/api/answer?taskId=t1&session=new`)).json()).answer.text, 'use the new endpoint');
+  assert.deepStrictEqual((await getState(base)).stalled, {});
 });

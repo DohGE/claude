@@ -38,6 +38,9 @@ run that was green. A script costs nothing while it runs; an agent is spawned on
    - `REGRESSION_GREEN` (exit 0) → point 4. A part it could not run is said, not hidden —
      `UNIT_SKIPPED <reason>`, `E2E_SKIPPED <reason>`, `PRECOMMIT_SKIPPED <reason>`: POST each as a
      `logEntry`; the summary reads them from `results/regression.json`.
+     `E2E_FLAKY <errorsPath> (<specs>)` is green too: the suite was red, and every spec that failed
+     in it passed when the script ran it again alone - the machine's load, not the code. POST the
+     line as a `logEntry`; never a fix agent for it, and never a second run to "make sure".
    - `REGRESSION_RED` (exit 1) → the red lines (`UNIT_FAILED <errorsPath>`, `E2E_FAILED <errorsPath>`,
      `MOCKS_LEFT <files>`, `PRECOMMIT_FAILED <errorsPath>`) go to a fix agent: render
      `task-info.cjs --step=9 --render --phase=regression-fix`, spawn it

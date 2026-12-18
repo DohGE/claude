@@ -169,7 +169,44 @@ test('the summary says when no unit test ran, and what CI said per branch', (t) 
   assert.match(text, /#201 `c1abcdef0`: CI czerwone — jenkins\/pr-merge: https:\/\/j\/job\/a\/1\//);
   assert.match(text, /error TS2304/);
   assert.match(text, /#202 `c2abcdef0`: CI nadal trwa \(jenkins\/pr-merge\)/);
-  assert.ok(!/#203[^\n]*CI/.test(text), 'a branch whose CI nobody asked about says nothing');
+  // The summary no longer waits for CI: a pushed commit without an answer yet says so.
+  assert.match(text, /#203 `c3abcdef`: CI sprawdzane w tle/);
+  const later = summary.render({ run: file, only: 'ci' });
+  assert.match(later, /^## fixPr — CI\n- #201 `c1abcdef0`: CI czerwone/);
+  assert.ok(!/Gate|podsumowanie/.test(later), 'the one section, nothing else');
+  assert.throws(() => summary.parseArgs([`--run=${file}`, '--only=gate']), /--only takes ci/);
+});
+
+// 25 questions and 539 minutes of waiting in a month's runs: the lessons were asked about before
+// the summary could be shown.
+test('what the comments taught is offered as a file with its command, never asked about; a --local run offers nothing', (t) => {
+  const dir = fs.realpathSync(tempDir(t, 'fpc-sum-lessons-'));
+  const target = (n, extra) => ({ branch: `b${n}`, pr: { number: 400 + n, title: `feat(X): ${n}`, url: `u${n}` }, reportPath: path.join(dir, `p${n}.md`), stack: { parent: null }, landing: 'rebase', ...extra });
+  const lesson = { rule: 'Never subscribe inside a template getter.', files: 'ts', example: 'get x() { this.s.subscribe() } → a field', source: 'PR #401' };
+  fs.writeFileSync(path.join(dir, 'p1.md.result.json'), JSON.stringify({ type: 'result', verdicts: [], lessons: [lesson] }));
+  fs.writeFileSync(path.join(dir, 'p2.md.result.json'), JSON.stringify({ type: 'result', verdicts: [], lessons: [{ rule: 'A local finding teaches nothing new.', files: 'ts' }] }));
+  const file = path.join(dir, 'run.json');
+  fs.writeFileSync(file, JSON.stringify({ project: dir, stacks: [], targets: [target(1), target(2, { local: true })] }));
+  const text = summary.render({ run: file, verify: 'no' });
+  assert.match(text, /### Lekcje z komentarzy\n- 1 nowa propozycja reguły przeglądu, nic nie dodano: `[^`]*run-lessons\.md`/);
+  assert.match(text, /dodaj lekcje 1,3/);
+  const offered = fs.readFileSync(summary.lessonsFileOf(file), 'utf8');
+  assert.match(offered, /1\. \[ts\] Never subscribe inside a template getter\./);
+  assert.ok(!offered.includes('A local finding'), 'the --local target is left out');
+  assert.match(offered, /--action=add --project=/);
+  assert.ok(!fs.existsSync(path.join(dir, '.claude', 'doh', 'local')), 'nothing was added');
+  fs.writeFileSync(file, JSON.stringify({ project: dir, stacks: [], targets: [target(2, { local: true })] }));
+  assert.ok(!summary.render({ run: file, verify: 'no' }).includes('Lekcje'));
+});
+
+test('the summary is written next to the run file and named on the last line', (t) => {
+  const dir = fs.realpathSync(tempDir(t, 'fpc-sum-file-'));
+  const file = path.join(dir, 'fixpr-run-1.json');
+  fs.writeFileSync(file, JSON.stringify({ project: dir, stacks: [], targets: [{ branch: 'a', pr: { number: 1, title: 't', url: 'u' }, reportPath: path.join(dir, 'a.md'), stack: { parent: null }, landing: 'rebase' }] }));
+  const res = require('node:child_process').spawnSync(process.execPath, [path.join(__dirname, 'fixpr-summary.cjs'), `--run=${file}`, '--verify=no'], { encoding: 'utf8' });
+  const out = res.stdout.trim().split(/\r?\n/);
+  assert.strictEqual(out[out.length - 1], `SUMMARY_FILE ${path.join(dir, 'fixpr-run-1-summary.md')}`);
+  assert.match(fs.readFileSync(path.join(dir, 'fixpr-run-1-summary.md'), 'utf8'), /^## fixPr — podsumowanie/);
 });
 
 // The five improvements report into one summary: a lost main node_modules first, a no-op landing,

@@ -39,6 +39,44 @@ function withoutAttribution(body) {
   return String(body).split(/\r?\n/).filter((line) => !ATTRIBUTION.test(line)).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// And it says what CHANGED - nothing of the run that built it. The brief once asked for the first
+// sentence to say where the pipeline stopped and which steps were skipped; a reviewer of the code
+// has no use for either, and the user asked for neither (2026-12-18). The brief no longer asks,
+// post-result.cjs refuses a description that carries such a sentence while its author can still
+// rewrite it, and what gets here anyway is taken out, a sentence at a time. Only what names the
+// run: a step of the pipeline next to what became of it, or a phrase no feature is described by.
+const STEPS = '(?:requirements|feature refinement|mockups|implementation|validation(?:\\s*(?:&|and)\\s*e2e)?|final code review|code review|mockoon mocks|story description|final regression)';
+const RUN_PHRASES = [
+  /\bcompleted with skipped steps\b/i,
+  new RegExp(`\\bfailed at (?:the )?${STEPS}\\b`, 'i'),
+  /\bnobody proved\b/i,
+  /\bpipeline (?:stopped|failed|ended|was stopped|was cut|did not finish)\b/i,
+  /\bfinalStatus\b/,
+];
+const STEP_REF = /\b(?:validation\s*(?:&|and)\s*e2e|final code review|code review|feature refinement|mockoon mocks|story description|final regression|(?:requirements|mockups|implementation|validation|review|regression) step)\b/i;
+const STEP_FATE = /\b(?:skipped|unproven|not (?:been )?(?:proven|verified|validated|run)|did not (?:run|finish)|never ran|failed|timed out|was stopped)\b/i;
+const sentencesOf = (text) => String(text).split(/(?<=[.!?])\s+/).filter((s) => s.trim());
+const leadOf = (line) => (line.match(/^\s*(?:[-*+]|\d+[.)])\s+|^\s*#+\s+|^\s*/) || [''])[0];
+function noteTest(finalStatus) {
+  const status = String(finalStatus || '').trim().toLowerCase();
+  return (s) => RUN_PHRASES.some((re) => re.test(s)) || (STEP_REF.test(s) && STEP_FATE.test(s))
+    || (!!status && status !== 'completed' && s.toLowerCase().includes(status));
+}
+// The sentences of a description that speak of the run, as written.
+function pipelineNotes(body, { finalStatus = '' } = {}) {
+  const isNote = noteTest(finalStatus);
+  return String(body).split(/\r?\n/).flatMap((line) => sentencesOf(line.slice(leadOf(line).length)).filter(isNote));
+}
+function withoutPipelineNotes(body, { finalStatus = '' } = {}) {
+  const isNote = noteTest(finalStatus);
+  return String(body).split(/\r?\n/).map((line) => {
+    if (!line.trim()) return '';
+    const lead = leadOf(line);
+    const kept = sentencesOf(line.slice(lead.length)).filter((s) => !isNote(s));
+    return kept.length ? `${lead}${kept.join(' ')}` : null;
+  }).filter((line) => line !== null).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function createPr(options, { send = github.request, findPr = github.findOpenPr, slugOf = github.repoSlug } = {}) {
   const root = path.resolve(options.root);
   const head = branchName(options.head);
@@ -57,7 +95,7 @@ function createPr(options, { send = github.request, findPr = github.findOpenPr, 
     }
   }
   const res = send(root, { path: `/repos/${slug.owner}/${slug.repo}/pulls`, method: 'POST',
-    body: { title: options.title.trim(), head, base, body: withoutAttribution(body) } });
+    body: { title: options.title.trim(), head, base, body: withoutPipelineNotes(withoutAttribution(body)) } });
   if (res.ok && res.json && res.json.html_url) return `PR_CREATED ${res.json.html_url}`;
   // Opened between the lookup and the request, by the user or another session.
   if (res.status === 422) {
@@ -80,4 +118,4 @@ if (require.main === module) {
   process.exitCode = line.startsWith('PR_FAILED') ? 1 : 0;
 }
 
-module.exports = { parseArgs, createPr, branchName, withoutAttribution };
+module.exports = { parseArgs, createPr, branchName, withoutAttribution, withoutPipelineNotes, pipelineNotes };

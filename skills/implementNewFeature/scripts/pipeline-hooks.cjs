@@ -24,6 +24,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const { taskFinished, resumable, runFinished } = require('./run-status.cjs');
+
 const skillDir = path.resolve(__dirname, '..');
 // A compacted session gets exactly the first 20,000 characters of SKILL.md back (codeReview's
 // measurement, 10 of 10 compactions on 2026-09-28/29); the same harness re-attaches this skill.
@@ -66,17 +68,34 @@ function isAlive(pid) {
 
 const pathKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
 
-// The live runs the transcript names: a stamp it mentions, under the project of any working
-// directory the session had (the Bash tool's `cd` moves it into worktrees) or under the skill.
-function findRun(input, env = process.env) {
-  let text;
+// One hook call reads its transcript once, however many of the questions below it asks.
+let lastTranscript = { file: null, text: null };
+function transcriptOf(input) {
+  if (lastTranscript.file === input.transcript_path && lastTranscript.text !== null) return lastTranscript.text;
+  let text = null;
   try {
     text = fs.readFileSync(input.transcript_path, 'utf8');
-  } catch {
-    return null;
-  }
+  } catch { /* no transcript: no run */ }
+  lastTranscript = { file: input.transcript_path, text };
+  return text;
+}
+
+// The ids this session has gone by: its own, and every one its transcript's lines carry (a
+// forked or continued session keeps the lines of the one before it). Only a JSONL field counts -
+// an id quoted inside a message is escaped there, and is somebody else's.
+function sessionsOf(input) {
+  const ids = new Set(input.session_id ? [String(input.session_id)] : []);
+  for (const m of (transcriptOf(input) || '').matchAll(/"sessionId":"([\w-]+)"/g)) ids.add(m[1]);
+  return ids;
+}
+
+// The live runs the transcript names, newest first: a stamp it mentions, under the project of any
+// working directory the session had (the Bash tool's `cd` moves it into worktrees) or under the skill.
+function findRuns(input, env = process.env) {
+  const text = transcriptOf(input);
+  if (text === null) return [];
   const stamps = new Set([...text.matchAll(reSessionStamp)].map((m) => m[1]));
-  if (stamps.size === 0) return null;
+  if (stamps.size === 0) return [];
   const cwds = new Set([input.cwd]);
   for (const m of text.matchAll(reCwd)) {
     try {
@@ -99,8 +118,25 @@ function findRun(input, env = process.env) {
   }
   // Each run's server is on the port its server.json names; were two of them live, the newest
   // run is the one going on.
-  runs.sort((a, b) => b.stamp.localeCompare(a.stamp));
-  return runs[0] || null;
+  return runs.sort((a, b) => b.stamp.localeCompare(a.stamp));
+}
+const findRun = (input, env = process.env) => findRuns(input, env)[0] || null;
+
+// The run this session DRIVES: one whose state names it as a task's orchestrator, with a task of
+// its own still open. Naming a run is not driving it: a session that only read a run's folder -
+// to review it, to debug it - was told "this session drives a run … start a waiter for t1", and
+// a waiter started on that word takes the task from its real orchestrator the moment that one
+// goes quiet (2026-12-18, a review session and run 20261217-140535). A run with no state on disk
+// yet is still at Setup: whoever names it started it.
+function drivenRun(input, env = process.env) {
+  const sessions = sessionsOf(input);
+  for (const run of findRuns(input, env)) {
+    const state = readJson(path.join(run.dir, 'pipeline-state.json'));
+    const all = state && Array.isArray(state.tasks) ? state.tasks : [];
+    const tasks = ownTasks(all, sessions).filter((t) => !taskFinished(t));
+    if (!all.length || tasks.length) return { run, all, tasks };
+  }
+  return null;
 }
 
 // SKILL.md's `## ` sections after the head a compaction keeps: [{ title, line, limit }].
@@ -138,10 +174,13 @@ function waiterOf(port, taskId, env) {
 }
 
 // The tasks whose orchestrator this session is: its one task. A run from before the server
-// recorded orchestrators names none, and its one session drives every task.
-function ownTasks(tasks, sessionId) {
-  const own = tasks.filter((t) => t.orchestrator && t.orchestrator.session && t.orchestrator.session === sessionId);
-  return own.length ? own : tasks;
+// recorded orchestrators names none, and its one session drives every task - but a run that DOES
+// name its orchestrators, none of them this session, is not this session's at all: the fallback
+// used to hand such a session every task.
+function ownTasks(tasks, sessionIds) {
+  const ids = typeof sessionIds === 'string' ? new Set([sessionIds]) : new Set(sessionIds || []);
+  const named = tasks.filter((t) => t.orchestrator && t.orchestrator.session);
+  return named.length ? named.filter((t) => ids.has(t.orchestrator.session)) : tasks;
 }
 
 const stepOf = (task, id) => (task.steps || []).find((s) => s.id === id) || null;
@@ -165,9 +204,11 @@ function lastStep(task) {
   return on[on.length - 1];
 }
 
-// What a task's next event needs: every section of SKILL.md's head the cut reached - the Stop and
-// delete protocols and Server helpers come back only this way - the failure protocol when a step
-// failed, and the step files of references/steps/ for the step each task stands at.
+// The sections of SKILL.md's head the cut reached - the Stop and delete protocols and Server
+// helpers come back only this way - and the failure protocol when a step failed. They are an
+// index, read when the event at hand needs one: the note used to say "before acting on a task,
+// Read" all of them, and every compaction of a run re-read 281 lines of SKILL.md and three step
+// files whatever its task stood at - then carried them through every turn that followed.
 function sectionsFor(tasks, skill) {
   const wanted = (title) => skill.sections.find((s) => s.title.startsWith(title));
   const picked = skill.sections.filter((s) => s.line <= skill.headLimit);
@@ -176,18 +217,23 @@ function sectionsFor(tasks, skill) {
   return picked.filter((s) => s && !seen.has(s.line) && seen.add(s.line));
 }
 
+// The one file of references/steps/ a task's next event is acted on by: the step it stands at -
+// the summary's once that is shown, and nothing else then.
 function stepFilesFor(tasks, skill) {
   const files = new Set();
   for (const task of tasks) {
+    if (task.summary) {
+      files.add(summaryFile);
+      continue;
+    }
     const n = Number(task.activeStep) || 1;
     if (stepFiles[n]) files.add(stepFiles[n]);
     // The form stays editable until implementation starts, so a revision can arrive at any step
     // of the route before it: 2, 3 and 8 (the story's id, though its tile sits before 4).
     if (task.step1Submitted && [1, 2, 3, 8].includes(n)) files.add(stepFiles[1]);
-    if (task.summary) files.add(stepFiles[7]);
     const last = lastStep(task);
     // A last step the user skipped after it failed leads to the summary just like a completed one.
-    if (task.summary || (last && ['completed', 'skipped'].includes((stepOf(task, last) || {}).status))) files.add(summaryFile);
+    if (last && ['completed', 'skipped'].includes((stepOf(task, last) || {}).status)) files.add(summaryFile);
   }
   const dir = `${path.dirname(skill.path)}/references/steps`;
   return [...files].map((name) => `${dir}/${name}`);
@@ -204,11 +250,9 @@ function loopCard(skillFile = path.join(skillDir, 'SKILL.md')) {
 
 function compactLines(input, env = process.env, skillFile = path.join(skillDir, 'SKILL.md')) {
   if (!input || typeof input.transcript_path !== 'string') return null;
-  const run = findRun(input, env);
-  if (!run) return null;
-  const state = readJson(path.join(run.dir, 'pipeline-state.json'));
-  const all = state && Array.isArray(state.tasks) ? state.tasks : [];
-  const tasks = ownTasks(all, input.session_id);
+  const driven = drivenRun(input, env);
+  if (!driven) return null;
+  const { run, all, tasks } = driven;
   const dir = run.dir.replace(/\\/g, '/');
   const out = [
     'implementNewFeature: this session was compacted while it drives a run. The run\'s state lives in the server, not in your memory - continue from it.',
@@ -228,10 +272,16 @@ function compactLines(input, env = process.env, skillFile = path.join(skillDir, 
   out.push('- agentIds are not in the server state: only the summary above carries them');
   const skill = skillSections(skillFile);
   if (skill) {
-    const reads = sectionsFor(tasks, skill).map((s) => `offset ${s.line} limit ${s.limit} (${s.title})`);
-    out.push(`- SKILL.md came back only up to about line ${skill.cutLine} (after a resumed session: not at all). Before acting on a task, Read ${skill.path} at: ${reads.join('; ')}; after a resumed session also offset 1 limit ${skill.headLimit} (the head).`);
+    const sections = sectionsFor(tasks, skill);
+    const failure = sections.find((s) => s.title.startsWith('Failure protocol'));
+    const reads = sections.filter((s) => s !== failure).map((s) => `offset ${s.line} limit ${s.limit} (${s.title})`);
+    out.push(`- SKILL.md came back only up to about line ${skill.cutLine} (after a resumed session: not at all); the loop card below stands in for it. Do NOT read it again whole - Read one section of ${skill.path} when the event at hand needs it: ${reads.join('; ')}; the head is offset 1 limit ${skill.headLimit}.`);
+    if (failure) out.push(`- a step failed: before you act on the user's decision, Read ${skill.path} offset ${failure.line} limit ${failure.limit} (${failure.title})`);
     const files = stepFilesFor(tasks.length ? tasks : [{ activeStep: 1 }], skill);
     if (files.length) out.push(`- the instructions of the step each task stands at: Read ${files.join(' and ')}`);
+    if (tasks.some((t) => t.summary)) {
+      out.push(`- a task at its summary: "Create pull request" is the server's own flow - you hear its outcome (\`pr_done\`); ${path.dirname(skill.path)}/references/steps/${stepFiles[7]} only when the user asks for Mockoon mocks`);
+    }
   }
   const card = loopCard(skillFile);
   if (card) out.push('', ...card);
@@ -244,15 +294,14 @@ function onCompact(input, env = process.env) {
 }
 
 // A run the transcript names whose server died rather than shut down: `server.json` is still there
-// (a clean shutdown removes it) and names a process that is gone, while a task is unfinished. Only
-// a run under a project's `.claude/doh/`, whose project is the folder that holds it.
+// (a clean shutdown removes it) and names a process that is gone, while a task of this session is
+// not over (run-status.cjs) - one that stands at its summary without a pull request too: its
+// "Create pull request" button needs the server, and until 0.39 nothing brought it back. Only a
+// run under a project's `.claude/doh/`, whose project is the folder that holds it.
 function deadRun(input, env = process.env) {
-  let text;
-  try {
-    text = fs.readFileSync(input.transcript_path, 'utf8');
-  } catch {
-    return null;
-  }
+  const text = transcriptOf(input);
+  if (text === null) return null;
+  const sessions = sessionsOf(input);
   const stamps = new Set([...text.matchAll(reSessionStamp)].map((m) => m[1]));
   const cwds = new Set([input.cwd]);
   for (const m of text.matchAll(reCwd)) {
@@ -268,8 +317,8 @@ function deadRun(input, env = process.env) {
       const server = readJson(path.join(dir, 'server.json'));
       if (!server || !Number.isInteger(server.pid) || isAlive(server.pid)) continue;
       const state = readJson(path.join(dir, 'pipeline-state.json'));
-      const tasks = state && Array.isArray(state.tasks) ? ownTasks(state.tasks, input.session_id) : [];
-      if (tasks.some((t) => !t.summary)) runs.push({ dir, stamp, project: cwd });
+      if (!state || !Array.isArray(state.tasks) || runFinished(state)) continue;
+      if (ownTasks(state.tasks, sessions).some(resumable)) runs.push({ dir, stamp, project: cwd });
     }
   }
   runs.sort((a, b) => b.stamp.localeCompare(a.stamp));
@@ -353,7 +402,7 @@ function contextTokens(transcript) {
 // whole conversation, so a 400k one costs four times a 100k one per turn - and the run's state is
 // in the server, which is what the compaction note brings back.
 function onStop(input, env = process.env) {
-  if (!input || typeof input.transcript_path !== 'string' || !findRun(input, env)) return null;
+  if (!input || typeof input.transcript_path !== 'string' || !drivenRun(input, env)) return null;
   const tokens = contextTokens(input.transcript_path);
   const threshold = Number(env.DOH_COMPACT_HINT_TOKENS) || compactHintTokens;
   if (tokens < threshold) return null;
@@ -364,5 +413,5 @@ function onStop(input, env = process.env) {
   return { systemMessage: `doh: this orchestrator's conversation holds about ${Math.round(tokens / 1000)}k tokens, and every wake-up of its loop re-reads them. Type /compact when no question is waiting: the run's state lives in the server, and the compaction note brings back where each task stands.` };
 }
 
-module.exports = { findRun, deadRun, restartServer, skillSections, sectionsFor, stepFilesFor, taskLine, ownTasks,
+module.exports = { findRun, findRuns, drivenRun, sessionsOf, deadRun, restartServer, skillSections, sectionsFor, stepFilesFor, taskLine, ownTasks,
   loopCard, compactLines, onCompact, onResume, onStop, contextTokens, reattachedChars };

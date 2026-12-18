@@ -1116,6 +1116,70 @@ test('acquireSlot waits for a free slot and takes over one whose owner is gone',
   assert.strictEqual(checks.acquireSlot(0, { dir }).waitedMs, 0, 'no limit, no slot');
 });
 
+// A free slot says nothing about memory: three Angular builds on two free slots and 700 MB left
+// is how a step "times out" and a machine goes to swap (2026-12, gates of 434/803/597 s side by side).
+test('a second heavy step waits for memory while another one runs, and never when it would run alone', (t) => {
+  const dir = fs.realpathSync(tempDir(t, 'fpc-slots-mem-'));
+  // Alone on the machine: low memory holds nothing back.
+  const first = checks.acquireSlot(2, { dir, minFreeMb: 1024, freeMem: () => 100 * 1048576, sleep: () => { throw new Error('must not wait'); } });
+  const mb = [300, 500, 4096];
+  let sleeps = 0;
+  const second = checks.acquireSlot(2, { dir, minFreeMb: 1024, freeMem: () => (mb[sleeps] || 4096) * 1048576, sleep: () => { sleeps += 1; } });
+  assert.strictEqual(sleeps, 2, 'waited until memory came back');
+  second.release();
+  // Memory that never comes back holds a step for a while, not for ever.
+  let clock = 1000;
+  const third = checks.acquireSlot(2, { dir, minFreeMb: 1024, freeMem: () => 1, now: () => clock, sleep: () => { clock += 60 * 1000; }, memWaitMs: 5 * 60 * 1000 });
+  assert.strictEqual(third.waitedMs, 5 * 60 * 1000);
+  third.release();
+  const off = checks.acquireSlot(2, { dir, freeMem: () => 1, sleep: () => { throw new Error('must not wait'); } });
+  off.release();
+  first.release();
+});
+
+// Three passes of one fix agent ran lint, the typecheck and the build three times over a tree in
+// which only a spec had changed between them (gates of 434, 803 and 597 s, 2026-12).
+test('a configured step that passed on this very tree with this very command is not run again', (t) => {
+  const root = makeProject(t, {});
+  configure(root, { steps: { lint: { command: 'npx eslint .' }, typecheck: { command: 'npx tsc --noEmit' }, test: { command: 'npx jest' }, build: { command: 'npx ng build' } } });
+  commitAll(root, 'one');
+  // An agent's pass runs on uncommitted work: the key is the worktree as it stands, not HEAD.
+  fs.writeFileSync(path.join(root, 'a.ts'), 'export const a = 1;\n');
+  const red = fakeRunner({ test: { exitCode: 1, output: 'FAIL a.spec.ts' } });
+  const first = checks.runChecks({ root, outDir: outDirFor(t), run: red, cache: true, changedFiles: ['a.ts'] });
+  assert.deepStrictEqual(red.calls.map((c) => c.options.step), ['lint', 'typecheck', 'test', 'build']);
+  assert.strictEqual(first.gate, 'red');
+  const green = fakeRunner();
+  const second = checks.runChecks({ root, outDir: outDirFor(t), run: green, cache: true, changedFiles: ['a.ts'] });
+  assert.deepStrictEqual(green.calls.map((c) => c.options.step), ['test'], 'only the step that was red runs again');
+  assert.deepStrictEqual(second.steps.map((s) => [s.step, s.status, Boolean(s.cached)]), [['lint', 'passed', true], ['typecheck', 'passed', true], ['test', 'passed', false], ['build', 'passed', true]]);
+  assert.match(stepNamed(second, 'build').reason, /passed on this same tree .*--cache=no/);
+  assert.strictEqual(stepNamed(second, 'build').command, 'npx ng build');
+  assert.strictEqual(second.gate, 'green');
+  fs.writeFileSync(path.join(root, 'a.ts'), 'export const a = 2;\n');
+  const changed = fakeRunner();
+  checks.runChecks({ root, outDir: outDirFor(t), run: changed, cache: true, changedFiles: ['a.ts'] });
+  assert.strictEqual(changed.calls.length, 4, 'another tree: every step runs');
+  const off = fakeRunner();
+  checks.runChecks({ root, outDir: outDirFor(t), run: off, cache: false, changedFiles: ['a.ts'] });
+  assert.strictEqual(off.calls.length, 4, '--cache=no runs every step');
+});
+
+test('a step is kept only when the tree it ran on is the tree still there, and a test step that ran no test is never kept', (t) => {
+  const root = makeProject(t, {});
+  configure(root, { steps: { lint: { command: 'npx eslint .' }, test: { command: 'npx jest' }, typecheck: false, build: false } });
+  commitAll(root, 'one');
+  // The agent edits while the gate runs: what lint read is no tree anybody can name.
+  const editing = (command, args, options) => {
+    if (options.step === 'lint') fs.writeFileSync(path.join(root, 'late.ts'), `// ${Date.now()}\n`);
+    return { exitCode: 0, timedOut: false, output: options.step === 'test' ? 'No tests found, exiting with code 0' : '' };
+  };
+  checks.runChecks({ root, outDir: outDirFor(t), run: editing, cache: true, changedFiles: ['a.ts'] });
+  const again = fakeRunner({ test: { output: 'Tests: 3 passed, 3 total' } });
+  checks.runChecks({ root, outDir: outDirFor(t), run: again, cache: true, changedFiles: ['a.ts'] });
+  assert.deepStrictEqual(again.calls.map((c) => c.options.step), ['lint', 'test']);
+});
+
 test('the result file is written whole, so a waiting agent never reads half of it', (t) => {
   const file = path.join(fs.realpathSync(tempDir(t, 'fpc-result-')), 'gate-1.json');
   checks.writeResultFile(file, { gate: 'green', steps: [] });

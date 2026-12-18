@@ -1319,6 +1319,26 @@ function renderConflictBrief(project, part, { prs, checksDir, push, language }) 
   return { agentPrompt: rendered.errors.length ? null : rendered.out, agentPromptErrors: rendered.errors };
 }
 
+// The landing agent's brief of a fixPr run (SKILL.md Step 5 point 2), rendered by the landing that
+// found it needs one: the pull request and the language are the run file's (the launch kept them),
+// the rest is `briefVars`. The orchestrator used to type the render call with three `--set=` flags
+// per stopped part, from values of two earlier answers.
+function renderLandBrief(runFile, branch, result) {
+  if (!result || !result.briefVars || !(result.status === 'conflict' || (result.status === 'gate-red' && result.mode === 'adapt'))) return {};
+  try {
+    const target = (JSON.parse(fs.readFileSync(runFile, 'utf8')).targets || []).find((t) => t.branch === branch);
+    if (!target || !target.promptPath || !target.pr) return {};
+    const values = {
+      ...JSON.parse(fs.readFileSync(result.briefVars, 'utf8')),
+      PR_NUMBER: String(target.pr.number), PR_URL: target.pr.url || 'none', LANGUAGE: (target.launch && target.launch.language) || 'English',
+    };
+    const rendered = require('../../../scripts/render-agent-prompt.cjs').renderFile({ template: agentTemplate, out: target.promptPath.replace(/\.md$/i, '-restack.md'), values });
+    return rendered.errors.length ? { agentPromptErrors: rendered.errors } : { agentPrompt: rendered.out };
+  } catch (err) {
+    return { agentPromptErrors: [String((err && err.message) || err)] };
+  }
+}
+
 function readState(file) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1419,6 +1439,7 @@ function main() {
       if (kept) result.warnings.push(kept);
     }
     if (args.action === 'land' && args.summary === 'yes') result = compactLand(result);
+    if (args.action === 'land' && args.run && args.branch) Object.assign(result, renderLandBrief(args.run, args.branch, result));
   } catch (err) {
     result = { status: 'error', errors: [String((err && err.message) || err)], warnings: [] };
   }
@@ -1428,7 +1449,7 @@ function main() {
 
 module.exports = {
   parseArgs, parsePairs, recordInRun, land, verify, push, cascade, climb, stackAction, plan, discoverStack, compactPart, landOptionsFromRun, pairsFromRun, parentChangesOf, parentImpactOf,
-  formatImpact, mergeJson3, mergeImports, autoResolve, pushWithRetry, squashedBoundary, briefVarsOf, checkIdentity, identityProblem, absent,
+  formatImpact, mergeJson3, mergeImports, autoResolve, pushWithRetry, squashedBoundary, briefVarsOf, checkIdentity, identityProblem, absent, renderLandBrief,
 };
 
 if (require.main === module) main();

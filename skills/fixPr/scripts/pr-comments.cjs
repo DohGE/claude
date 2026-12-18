@@ -38,7 +38,7 @@ function parseArgs(argv) {
     else if (m[1] === 'push') args.push = m[2].trim();
     else if (m[1] === 'dry-run') args.dryRun = m[2].trim();
     else if (m[1] === 'preflight') args.preflight = m[2].trim();
-    else if (m[1] === 'local') args.local = m[2].split(/[\s,;]+/).map((id) => id.trim().toLowerCase()).filter(Boolean);
+    else if (m[1] === 'local') args.local = /^report:/i.test(m[2].trim()) ? [`report:${m[2].trim().slice(7).trim()}`] : m[2].split(/[\s,;]+/).map((id) => id.trim().toLowerCase()).filter(Boolean);
     else unknown.push(arg);
   }
   if (unknown.length > 0) {
@@ -50,9 +50,18 @@ function parseArgs(argv) {
   if (args.local !== null && args.local.length === 0) {
     throw new Error('--local needs the ids of the codeReview findings to fix (--local="da3d32cd,b4309764").');
   }
-  const bad = (args.local || []).filter((id) => !reFindingId.test(id));
-  if (bad.length > 0) {
-    throw new Error(`--local: ${bad.join(', ')} is no codeReview finding id - an id is the 8 hex characters the report shows on a finding (e.g. da3d32cd, or da3d32cd-2 for a repeat).`);
+  const selection = localSelection(args.local);
+  if (selection && selection.report !== undefined) {
+    if (!selection.report) throw new Error('--local=report:<path> needs the report\'s path (a raport.html or raport.md of a codeReview run).');
+  } else if (selection && selection.all) {
+    if (args.local.length > 1) throw new Error('--local=all stands alone: it already takes every finding of the newest report (all:<severity> narrows it).');
+    const unknownSeverity = (selection.severities || []).filter((s) => !localSeverities.includes(s));
+    if (unknownSeverity.length || (selection.severities && selection.severities.length === 0)) throw new Error('--local=all:<severity> takes critical, high, medium or low, joined with + (all:critical+high).');
+  } else {
+    const bad = (args.local || []).filter((id) => !reFindingId.test(id));
+    if (bad.length > 0) {
+      throw new Error(`--local: ${bad.join(', ')} is no codeReview finding id - an id is the 8 hex characters the report shows on a finding (e.g. da3d32cd, or da3d32cd-2 for a repeat); every finding of the newest report is --local=all.`);
+    }
   }
   return args;
 }
@@ -60,6 +69,18 @@ function parseArgs(argv) {
 // A finding's id in a codeReview report (render-report.cjs findingId): 8 hex characters, and a
 // `-<n>` suffix for the second identical finding of a file.
 const reFindingId = /^[0-9a-f]{8}(?:-\d+)?$/;
+const localSeverities = ['critical', 'high', 'medium', 'low'];
+
+// What `--local` names: finding ids; `all` (optionally `all:<severity>+<severity>`) - every finding
+// of the branch's newest report; or `report:<path>` - every finding of that one file. "Fix what the
+// review found" used to mean reading the report for its ids and typing them into the flag.
+function localSelection(local) {
+  if (!Array.isArray(local) || local.length === 0) return null;
+  const first = local[0];
+  if (first.startsWith('report:')) return { report: first.slice(7) };
+  if (/^all(:|$)/.test(first)) return { all: true, severities: first.includes(':') ? first.slice(4).split('+').map((s) => s.trim()).filter(Boolean) : null };
+  return { ids: local };
+}
 
 // The codeReview reports of one branch, newest run first: `<root>/runs/<stamp>/<branch>/raport.html`
 // (its findings in the page's `report-data` JSON) or `raport.md` (parsed the way the renderer does).
@@ -100,9 +121,13 @@ function findingsOfReport(file) {
 // The findings of `ids` the branch's reports hold, each from the newest report that has it,
 // as the agent reads them: where, how bad, what is wrong, what is expected, and which report.
 function localFindings(project, branch, ids, skillDir) {
-  const wanted = new Set(ids);
+  const selection = localSelection(ids) || { ids: [] };
+  const wanted = new Set(selection.ids || []);
+  const takes = (f, id) => (selection.ids ? wanted.has(id) : !selection.severities || selection.severities.includes(String(f.severity || '').toLowerCase()));
+  // `all`: the newest report alone - what an older run found is fixed since, or found again.
+  const reports = selection.report ? [{ file: selection.report }] : reportFilesOf(project, branch, skillDir).slice(0, selection.all ? 1 : undefined);
   const found = new Map();
-  for (const { file } of reportFilesOf(project, branch, skillDir)) {
+  for (const { file } of reports) {
     let findings = [];
     try {
       findings = findingsOfReport(file);
@@ -111,7 +136,7 @@ function localFindings(project, branch, ids, skillDir) {
     }
     for (const f of findings) {
       const id = String(f.id || '').toLowerCase();
-      if (!wanted.has(id) || found.has(id)) continue;
+      if (!id || !takes(f, id) || found.has(id)) continue;
       found.set(id, {
         id,
         path: f.file,
@@ -128,7 +153,7 @@ function localFindings(project, branch, ids, skillDir) {
       });
     }
   }
-  const picked = ids.filter((id) => found.has(id)).map((id) => found.get(id));
+  const picked = selection.ids ? ids.filter((id) => found.has(id)).map((id) => found.get(id)) : [...found.values()];
   for (const finding of picked) {
     const stale = staleReason(project, branch, finding);
     if (stale) finding.stale = stale;
@@ -366,7 +391,10 @@ function collectLocal(branch, pr, commitMessage, ctx) {
   const findings = localFindings(project, branch, ctx.local, ctx.skillDir);
   for (const f of findings) ctx.matched.add(f.id);
   if (findings.length === 0) {
-    result.warnings.push(`${branch}: none of the --local ids is in a codeReview report of this branch; this run will only bring its checks green.`);
+    const named = localSelection(ctx.local) || {};
+    result.warnings.push(named.ids
+      ? `${branch}: none of the --local ids is in a codeReview report of this branch; this run will only bring its checks green.`
+      : `${branch}: ${named.report ? `${named.report} holds` : 'its newest codeReview report holds'} no finding${named.severities ? ` of severity ${named.severities.join(', ')}` : ''} (or there is no report); this run will only bring its checks green.`);
   }
   const stale = findings.filter((f) => f.stale);
   if (stale.length > 0) {
@@ -682,6 +710,10 @@ function collect(options) {
     result.errors.push('No branches given (expected --branches="a,b;c").');
     return result;
   }
+  if (names.length > 1 && (localSelection(options.local) || {}).report) {
+    result.errors.push(`--local=report:<path> names one report, so it takes one branch (${names.length} were given): run each branch with its own report, or --local=all for every branch's newest one.`);
+    return result;
+  }
   // What the run will need from this machine, before a comment is read: origin reachable without
   // a prompt, a git identity, a token GitHub accepts, a complete node_modules (preflight.cjs). A
   // failure the run cannot get past stops it here, with its fix, before any worktree exists.
@@ -788,7 +820,7 @@ function collect(options) {
       }
     }
   }
-  if (local) {
+  if (local && localSelection(local).ids) {
     const missing = local.filter((id) => !ctx.matched.has(id));
     if (missing.length > 0) {
       result.warnings.push(`--local: ${missing.join(', ')} found in no codeReview report of ${names.join(', ')} - check the id on the report page, and that its branch is among the named ones.`);
@@ -859,6 +891,6 @@ function writeRunFile(result) {
   return file;
 }
 
-module.exports = { foldWarnings, writeRunFile, openChildren, stackAbove, dedupeBotNotes, parseArgs, commitPrefixFor, commitMessageFor, pruneArtifacts, collectBranch, collect, briefThread, briefNote, replaySource, localFindings, reportFilesOf, annotateStacks, remoteTips };
+module.exports = { foldWarnings, writeRunFile, openChildren, stackAbove, dedupeBotNotes, parseArgs, commitPrefixFor, commitMessageFor, pruneArtifacts, collectBranch, collect, briefThread, briefNote, replaySource, localFindings, localSelection, findingsOfReport, reportFilesOf, annotateStacks, remoteTips };
 
 if (require.main === module) main();

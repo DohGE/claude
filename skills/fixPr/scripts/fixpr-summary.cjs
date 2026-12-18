@@ -9,25 +9,41 @@
 // rejected comment's ground or a file to look at is easily left out. Printed as Markdown; the
 // orchestrator's final message is this text as it is.
 //
-// Usage: node fixpr-summary.cjs --run=<fixpr-run-*.json> [--verify=yes|no]
+// It never waits for CI: a pushed branch whose check has not answered yet says so, and
+// `--only=ci` prints that one section again once ci-status.cjs has ended. A summary held back for
+// CI kept the user from every other line of it for up to fifteen minutes.
+//
+// What the fixed comments taught is offered here as well, as a file with the command that adds the
+// rules (pr-lessons.cjs --action=offer): asking for the choice before the summary cost 25 questions
+// and 539 minutes of waiting in a month's runs.
+//
+// The text also goes to `<run file>-summary.md`, named on the last line (`SUMMARY_FILE <path>`,
+// FIXED IDENTIFIER): an output filter that drops or folds lines of a tool's output cannot reach it.
+//
+// Usage: node fixpr-summary.cjs --run=<fixpr-run-*.json> [--verify=yes|no] [--only=ci]
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { runScript } = require('./fixpr-launch.cjs');
 const { failureCount } = require('./fixpr-after.cjs');
 
+const summaryFileOf = (runFile) => `${runFile.replace(/\.json$/i, '')}-summary.md`;
+const lessonsFileOf = (runFile) => `${runFile.replace(/\.json$/i, '')}-lessons.md`;
+
 function parseArgs(argv) {
-  const args = { run: '', verify: 'yes' };
+  const args = { run: '', verify: 'yes', only: '' };
   const unknown = [];
   for (const arg of argv) {
     const m = arg.match(/^--([a-z-]+)=(.*)$/);
     if (!m) { unknown.push(arg); continue; }
     if (m[1] === 'run') args.run = m[2];
     else if (m[1] === 'verify') args.verify = m[2].trim();
+    else if (m[1] === 'only') args.only = m[2].trim();
     else unknown.push(arg);
   }
-  if (unknown.length) throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --run, --verify).`);
+  if (unknown.length) throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --run, --verify, --only).`);
   if (!args.run) throw new Error('--run is required.');
+  if (!['', 'ci'].includes(args.only)) throw new Error('--only takes ci.');
   return args;
 }
 
@@ -164,12 +180,14 @@ function partRanges(parts) {
 }
 
 // What CI said about the pushed commit (ci-status.cjs, `<checksDir>/ci-status.json`): green, red
-// with the lines that say why, or still running. Nothing when CI was never asked.
+// with the lines that say why, or still running. A pushed commit CI has not answered for yet is
+// being checked in the background (SKILL.md Step 5b); nothing for a branch that pushed nothing.
 const ciShown = 8;
 
 function ciText(pr, t) {
   const s = t.checksDir ? readJson(path.join(t.checksDir, 'ci-status.json')) : null;
-  if (!s) return null;
+  const o = t.outcome || {};
+  if (!s) return o.pushed && o.commit ? [`- ${pr} \`${short(o.commit)}\`: CI sprawdzane w tle — wynik po jego zakończeniu`] : null;
   const at = `\`${short(s.sha)}\``;
   if (s.state === 'success') return [`- ${pr} ${at}: CI zielone`];
   if (s.state === 'pending') return [`- ${pr} ${at}: CI nadal trwa (${(s.pending || []).join(', ') || 'start'})`];
@@ -195,10 +213,29 @@ function bottomsOf(data) {
   return [...new Set(names)].map((b) => byBranch.get(b)).filter((t) => t && t.pr && t.pr.base).map((t) => ({ branch: t.branch, base: t.pr.base }));
 }
 
+// What the fixed comments taught, as a file for the user to decide from. Not under `--local`: every
+// finding there comes from the review's own rules (31 such lessons were refused on 2026-11-16).
+function lessonLines(data, runFile, offer) {
+  const files = (data.targets || []).filter((t) => !t.local).map((t) => `${t.reportPath}.result.json`)
+    .filter((f) => ((readJson(f) || {}).lessons || []).length > 0);
+  if (!files.length) return [];
+  const project = data.project || path.dirname(runFile);
+  const res = (offer || require('../../codeReview/scripts/pr-lessons.cjs').offer)(project, files, lessonsFileOf(runFile));
+  if (!res || !res.offered) return [];
+  return [
+    `- ${res.offered} ${res.offered === 1 ? 'nowa propozycja reguły' : 'nowych propozycji reguł'} przeglądu${res.known ? ` (${res.known} już w regułach projektu)` : ''}, nic nie dodano: \`${res.out}\``,
+    `- dodanie: napisz „dodaj lekcje” (wszystkie nowe) albo „dodaj lekcje 1,3” — albo \`${res.add}\` z \`--pick=1,3\``,
+  ];
+}
+
 function render(options, deps = {}) {
   const run = deps.run || runScript;
   const data = JSON.parse(fs.readFileSync(options.run, 'utf8'));
   const targets = data.targets || [];
+  if (options.only === 'ci') {
+    const ci = targets.flatMap((t) => ciText(`#${t.pr.number}`, t) || []);
+    return `${['## fixPr — CI', ...(ci.length ? ci : ['- żadna gałąź nie została wypchnięta'])].join('\n')}\n`;
+  }
   const lines = ['## fixPr — podsumowanie', '', '| PR | Commit | Lądowanie | Push | Naprawione / odrzucone / bez akcji |', '|---|---|---|---|---|'];
   const rejected = [];
   const answered = [];
@@ -305,13 +342,23 @@ function render(options, deps = {}) {
     }
   }
   lines.push(...section('Stos', stacks));
+  lines.push(...section('Lekcje z komentarzy', deps.lessons === false ? [] : lessonLines(data, options.run, deps.lessons)));
   lines.push(...section('Uwagi', notes));
   return `${lines.join('\n')}\n`;
 }
 
 function main() {
   try {
-    process.stdout.write(render(parseArgs(process.argv.slice(2))));
+    const args = parseArgs(process.argv.slice(2));
+    const text = render(args);
+    let named = '';
+    if (!args.only) {
+      try {
+        fs.writeFileSync(summaryFileOf(args.run), text, 'utf8');
+        named = `SUMMARY_FILE ${summaryFileOf(args.run)}\n`;
+      } catch { /* the printed text is the summary */ }
+    }
+    process.stdout.write(`${text}${named}`);
     process.exit(0);
   } catch (err) {
     process.stdout.write(`fixpr-summary: ${(err && err.message) || err}\n`);
@@ -319,6 +366,6 @@ function main() {
   }
 }
 
-module.exports = { parseArgs, render, impactLines, distinctTails, sharedPrefix, partRanges, bottomsOf };
+module.exports = { parseArgs, render, impactLines, distinctTails, sharedPrefix, partRanges, bottomsOf, summaryFileOf, lessonsFileOf };
 
 if (require.main === module) main();

@@ -11,7 +11,18 @@
 //
 // Usage: node session-metrics.cjs --transcript=<session .jsonl>            the file a hook's input names
 //        node session-metrics.cjs --session=<session id> [--projects=<dir>] searched under ~/.claude/projects
+//        node session-metrics.cjs --since=<YYYY-MM-DD> [--project=<project path>] [--projects=<dir>]
 //        [--out=<file>]   also written there; stdout always gets the JSON
+//
+// `--since` is the month's view in one call: every session whose transcript changed since that
+// day and that ran a doh skill (of one project with `--project`), each with its skills and
+// totals, and the same tables summed over all of them. The month of 2026-11-18..12-18 was
+// measured by hand over 36 sessions and 1054 transcripts, with scripts written for the occasion.
+//
+// `--event=session-end` is the plugin's SessionEnd hook: a session in which a doh skill ran
+// (lean-mode.cjs keeps that flag) leaves its numbers in `<cwd>/.claude/doh/metrics/` when doh keeps
+// its run files in that folder, computed by a process of its own so the session's end waits for
+// nothing. Every other session: nothing.
 //
 // Output (JSON): `totals`, `byAgent` (one entry per agent type and model), `heaviest` (the ten
 // conversations that read the most cache), `refusals` (codeReview's refused parts by reason),
@@ -24,16 +35,22 @@ const os = require('node:os');
 const path = require('node:path');
 
 function parseArgs(argv) {
-  const args = { transcript: '', session: '', projects: path.join(os.homedir(), '.claude', 'projects'), out: '' };
+  const args = { transcript: '', session: '', projects: path.join(os.homedir(), '.claude', 'projects'), out: '', since: '', project: '', event: '' };
   for (const arg of argv) {
     const m = arg.match(/^--([a-z-]+)=(.*)$/) || [];
     if (m[1] === 'transcript') args.transcript = m[2];
     else if (m[1] === 'session') args.session = m[2];
     else if (m[1] === 'projects') args.projects = m[2];
     else if (m[1] === 'out') args.out = m[2];
-    else throw new Error(`Unknown argument ${arg} (expected --transcript=<file> or --session=<id>, [--projects=<dir>], [--out=<file>])`);
+    else if (m[1] === 'since') {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(m[2]) || Number.isNaN(Date.parse(m[2]))) throw new Error('--since takes a date (--since=YYYY-MM-DD)');
+      args.since = m[2];
+    } else if (m[1] === 'project') args.project = m[2];
+    else if (m[1] === 'event') args.event = m[2];
+    else throw new Error(`Unknown argument ${arg} (expected --transcript=<file>, --session=<id> or --since=<YYYY-MM-DD>, [--project=<path>], [--projects=<dir>], [--out=<file>])`);
   }
-  if (!args.transcript && !args.session) throw new Error('--transcript=<session .jsonl> or --session=<id> is required');
+  if (args.event && args.event !== 'session-end') throw new Error('--event takes session-end');
+  if (!args.transcript && !args.session && !args.since && !args.event) throw new Error('--transcript=<session .jsonl>, --session=<id> or --since=<YYYY-MM-DD> is required');
   return args;
 }
 
@@ -231,7 +248,143 @@ function metrics(transcript) {
   };
 }
 
-if (require.main === module) {
+// The folder Claude Code keeps a project's transcripts in: its path, every character that is
+// no letter or digit turned into a dash.
+const projectFolder = (project) => path.resolve(project).replace(/[^A-Za-z0-9]/g, '-');
+
+// The doh skills a session ran, by the Skill tool's calls and the user's own slash commands.
+function skillsOf(transcript) {
+  let text = '';
+  try {
+    text = fs.readFileSync(transcript, 'utf8');
+  } catch {
+    return [];
+  }
+  const found = new Set();
+  for (const m of text.matchAll(/"skill":\s*"doh:([A-Za-z]+)"|<command-name>\/doh:([A-Za-z]+)/g)) found.add(m[1] || m[2]);
+  return [...found].sort();
+}
+
+const SUMMED = ['agents', 'turns', 'toolCalls', 'input', 'cacheRead', 'cacheWrite', 'output', 'toolErrors'];
+
+function since({ since: day, projects, project = '' }) {
+  const from = Date.parse(`${day}T00:00:00`);
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(projects, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  } catch { /* no projects folder: no session */ }
+  if (project) dirs = dirs.filter((name) => name.toLowerCase() === projectFolder(project).toLowerCase());
+  const all = [];
+  for (const name of dirs) {
+    let files = [];
+    try {
+      files = fs.readdirSync(path.join(projects, name)).filter((n) => n.endsWith('.jsonl'));
+    } catch { /* unreadable: skipped */ }
+    for (const file of files) {
+      const transcript = path.join(projects, name, file);
+      let changed = 0;
+      try {
+        changed = fs.statSync(transcript).mtimeMs;
+      } catch { /* gone since the listing */ }
+      if (changed < from) continue;
+      const skills = skillsOf(transcript);
+      if (skills.length) all.push({ project: name, skills, m: metrics(transcript) });
+    }
+  }
+  all.sort((a, b) => String(a.m.from).localeCompare(String(b.m.from)));
+  const totals = { sessions: all.length };
+  for (const key of SUMMED) totals[key] = all.reduce((sum, x) => sum + (x.m.totals[key] || 0), 0);
+  const groups = new Map();
+  for (const x of all) {
+    for (const a of x.m.byAgent) {
+      const key = `${a.agent}|${a.model}|${a.effort}`;
+      const g = groups.get(key) || { agent: a.agent, model: a.model, effort: a.effort, agents: 0, turns: 0, cacheRead: 0, cacheWrite: 0, output: 0, maxContext: 0, toolErrors: 0 };
+      for (const k of ['agents', 'turns', 'cacheRead', 'cacheWrite', 'output', 'toolErrors']) g[k] += a[k] || 0;
+      g.maxContext = Math.max(g.maxContext, a.maxContext || 0);
+      if (a.withRefusedPart !== undefined) g.withRefusedPart = (g.withRefusedPart || 0) + a.withRefusedPart;
+      groups.set(key, g);
+    }
+  }
+  const merged = (key) => {
+    const counts = new Map();
+    for (const x of all) for (const { what, count } of x.m[key]) counts.set(what, (counts.get(what) || 0) + count);
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([what, count]) => ({ count, what }));
+  };
+  const shell = {};
+  for (const x of all) for (const [kind, count] of Object.entries(x.m.shell)) shell[kind] = (shell[kind] || 0) + count;
+  return {
+    since: day,
+    sessions: all.map((x) => ({ session: x.m.session, project: x.project, skills: x.skills, from: x.m.from, to: x.m.to, totals: x.m.totals })),
+    totals,
+    byAgent: [...groups.values()].sort((a, b) => b.cacheRead - a.cacheRead),
+    waiting: { turns: all.reduce((sum, x) => sum + x.m.waiting.turns, 0), tokensRead: all.reduce((sum, x) => sum + x.m.waiting.tokensRead, 0) },
+    refusals: merged('refusals'),
+    toolErrors: merged('toolErrors'),
+    shell,
+  };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const pad = (n) => String(n).padStart(2, '0');
+
+// The SessionEnd hook's work: the path it wrote, null when the session is none of doh's.
+function sessionEnd({ input, env = process.env, now = new Date() }) {
+  try {
+    const sid = input && input.session_id;
+    if (typeof sid !== 'string' || !UUID.test(sid)) return null;
+    const flags = env.DOH_LEAN_STATE_DIR || path.join(os.tmpdir(), 'claude-doh-lean');
+    if (!fs.existsSync(path.join(flags, sid))) return null;
+    const transcript = String((input && input.transcript_path) || '');
+    const cwd = String((input && input.cwd) || '');
+    if (!transcript || !cwd || !fs.existsSync(transcript)) return null;
+    // Only where doh already keeps its run files: a session that ended in some other folder leaves
+    // nothing behind there. The catch-all .gitignore of that folder is the reviews' own.
+    const doh = path.join(cwd, '.claude', 'doh');
+    if (!fs.existsSync(doh)) return null;
+    try {
+      require('../skills/codeReview/scripts/review-context.cjs').ensureDohGitignore(doh);
+    } catch { /* best effort, as everywhere it is written */ }
+    const dir = path.join(doh, 'metrics');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const file = path.join(dir, `${stamp}-${sid.slice(0, 8)}.json`);
+    fs.writeFileSync(file, `${JSON.stringify(metrics(transcript), null, 2)}\n`, 'utf8');
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+// The hook itself answers at once: the numbers of a long session take seconds to read, and a
+// session's end must not wait for them. `--hook-input=<file>` is the detached half.
+function hook() {
+  const handed = process.argv.slice(2).map((arg) => arg.match(/^--hook-input=(.+)$/)).find(Boolean);
+  if (handed) {
+    try {
+      sessionEnd({ input: JSON.parse(fs.readFileSync(handed[1], 'utf8')) });
+    } catch { /* nothing to say to anybody */ }
+    try {
+      fs.rmSync(handed[1], { force: true });
+    } catch { /* a leftover in the temp folder */ }
+    return;
+  }
+  // All SessionEnd hooks of a session share 1.5 seconds (Claude Code's own limit), and stdin may
+  // never reach EOF: the input is taken as soon as it parses (lean-mode.cjs readHookInput), and the
+  // reading of the transcripts is a process of its own.
+  require('./lean-mode.cjs').readHookInput(process.stdin, 700).then((input) => {
+    try {
+      if (!input || !UUID.test(String(input.session_id || ''))) return;
+      const file = path.join(os.tmpdir(), `doh-session-end-${input.session_id}.json`);
+      fs.writeFileSync(file, JSON.stringify(input), 'utf8');
+      require('node:child_process').spawn(process.execPath, [__filename, '--event=session-end', `--hook-input=${file}`],
+        { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } catch { /* a hook that cannot read its input does nothing */ }
+  }).finally(() => process.exit(0));
+}
+
+if (require.main === module && process.argv.slice(2).some((arg) => arg === '--event=session-end')) {
+  hook();
+} else if (require.main === module) {
   let args;
   try {
     args = parseArgs(process.argv.slice(2));
@@ -239,14 +392,14 @@ if (require.main === module) {
     process.stderr.write(`${err.message}\n`);
     process.exit(1);
   }
-  const transcript = args.transcript || findTranscript(args.session, args.projects);
-  if (!transcript || !fs.existsSync(transcript)) {
+  const transcript = args.since ? '' : args.transcript || findTranscript(args.session, args.projects);
+  if (!args.since && (!transcript || !fs.existsSync(transcript))) {
     process.stderr.write(`No transcript found for ${args.transcript || args.session}.\n`);
     process.exit(1);
   }
-  const out = JSON.stringify(metrics(transcript), null, 2);
+  const out = JSON.stringify(args.since ? since(args) : metrics(transcript), null, 2);
   if (args.out) fs.writeFileSync(args.out, `${out}\n`, 'utf8');
   process.stdout.write(`${out}\n`);
 }
 
-module.exports = { parseArgs, findTranscript, shellKind, refusalReasons, readTranscript, metrics };
+module.exports = { parseArgs, findTranscript, shellKind, refusalReasons, readTranscript, metrics, since, skillsOf, projectFolder, sessionEnd };
