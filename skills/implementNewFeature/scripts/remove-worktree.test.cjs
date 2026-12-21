@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const { removeWorktree } = require('./remove-worktree.cjs');
+const { removeWorktree, linkCandidates, unlinkWorktreeLinks } = require('./remove-worktree.cjs');
 
 const run = (dir, args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -40,6 +40,28 @@ test('a committed worktree goes, and a node_modules linked into it keeps every f
   assert.ok(fs.existsSync(path.join(real, 'pkg', 'index.js')), 'the link is removed, never what it points at');
   assert.ok(!run(main, ['worktree', 'list']).includes('feature-x-t1'));
   assert.ok(run(main, ['branch', '--list', 'feature/x']).includes('feature/x'), 'the branch and its commits stay');
+});
+
+test('links are looked for where git says one can be: ignored and untracked entries, never the tracked tree', (t) => {
+  const { base, main, tree } = repoWithWorktree(t);
+  const real = path.join(base, 'real_cache');
+  fs.mkdirSync(real);
+  fs.writeFileSync(path.join(real, 'kept.txt'), 'kept\n');
+  fs.symlinkSync(real, path.join(tree, 'node_modules'), 'junction');
+  // A real ignored folder with a link deeper inside it.
+  fs.appendFileSync(path.join(main, '.gitignore'), 'dist\n');
+  fs.copyFileSync(path.join(main, '.gitignore'), path.join(tree, '.gitignore'));
+  run(tree, ['commit', '-q', '-am', 'ignore dist']);
+  fs.mkdirSync(path.join(tree, 'dist', 'deep'), { recursive: true });
+  fs.symlinkSync(real, path.join(tree, 'dist', 'deep', 'cache'), 'junction');
+  assert.deepStrictEqual(linkCandidates(tree).sort(), ['dist', 'node_modules']);
+  const removed = unlinkWorktreeLinks(tree).map((p) => path.relative(tree, p).replace(/\\/g, '/')).sort();
+  assert.deepStrictEqual(removed, ['dist/deep/cache', 'node_modules']);
+  assert.ok(fs.existsSync(path.join(real, 'kept.txt')));
+  assert.strictEqual(removeWorktree({ project: main, root: tree }), `WORKTREE_REMOVED ${tree}`);
+  assert.ok(fs.existsSync(path.join(real, 'kept.txt')), 'what the links pointed at is still there');
+  // Git that cannot say walks the whole tree instead.
+  assert.strictEqual(linkCandidates(path.join(base, 'no-such-folder')), null);
 });
 
 test('a worktree with uncommitted work, the main checkout and a stranger are kept', (t) => {

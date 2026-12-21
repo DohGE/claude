@@ -44,7 +44,8 @@ once for the whole review: the run you are making finishes as it started, and th
 whatever the `Run <r>:` line says at that moment. When there is no such line any more, no listed
 run is left.
 
-Every run's arguments are `staged <its flags> {{WALKER_FLAGS}} --project="{{ROOT}}"` — the walker
+Every run's arguments are `staged <its flags> {{WALKER_FLAGS}}`, and the tree under review is
+`--project="{{ROOT}}"` (the card's own flag, beside `--args`) — the walker
 flags (the model and effort the requirements form set for this review's window walkers; empty
 when it set none) go on every run, and are never one of the user's run flags. Staged mode is the only one
 that sees the changes (the pipeline never commits). `--project="{{ROOT}}"` is just as mandatory:
@@ -74,12 +75,14 @@ nothing. Without them, a retry after an E2E suite failed at the login redoes a f
 its fixes - in one run about 25 minutes and 20 million tokens - for a result it already has.
 
 1. Stage everything: `git -C "{{ROOT}}" add -A`. Progress 10.
-2. Review: invoke the `doh:codeReview` skill via the Skill tool — ONCE per agent, on run 1. Its
-   instructions then sit in your context verbatim, so every later run runs that same procedure
-   again, from its first step, with its own arguments in place of run 1's; do NOT call the Skill
-   tool again — a second call only loads a second copy of the same ~15 000 tokens. A later run is
-   still a `doh:codeReview` run, by the skill's own instructions, and everything below about it
-   applies unchanged.
+2. Review: a `doh:codeReview` run, started through the skill's nested-run card. Read
+   `{{SKILL_DIR}}/../codeReview/references/nested-run.md` ONCE per agent, on run 1, and follow it
+   on every run with that run's arguments: the skill's context script, its window walkers, its
+   cross-file agent and its assembly make the review — you dispatch them and never walk a file.
+   Do NOT load the skill itself (Skill tool) unless the card sends you there: its instructions
+   (26 kB), and for a target it would have you walk the walk's rules (65 kB) and the rulebook's
+   copies, would be re-read by this conversation with every call of the fixes that follow.
+   A later run is the card again, from its point 1.
    It writes a findings report and fixes nothing. Which one depends on the run's flags: with
    `--only-md` the Markdown at the context JSON's `reportPath`, otherwise an interactive page at
    `htmlReportPath`, after which the skill deletes the Markdown unless its parser warned. Never
@@ -88,30 +91,24 @@ its fixes - in one run about 25 minutes and 20 million tokens - for a result it 
 
        node "{{SKILL_DIR}}/scripts/report-findings.cjs" --report="<reportPath>" --html="<htmlReportPath>"
 
-   → `{"count","findings":[{"file","severity","lines","problem","rule","expected"}],"emptyState"}`,
+   → `{"count","findings":[{"id","file","severity","lines","problem","rule","expected"}],"emptyState"}`,
    from the Markdown while it exists and from the page's own data otherwise. `count` 0 is a run
    with no findings. `errors[]` non-empty means the run left no report: the skill crashed.
-   **The rulebook is read ONCE per agent, not once per run.** The skill's step 2
-   sends you to read the `numberedPath` copy of every entry of `instructionsCatalog`; its rule
-   against working from memory is there so nobody reviews from RECOLLECTION, and on a later run the
-   copies are not a recollection — they are sitting in your context verbatim from an earlier one.
-   Measured on the codeReview skill's 59-file test environment: a full run's copies come to
-   ~32 000 tokens, and a `--since-last` run narrowed to one folder still hands out ~7 000–16 000,
-   because they grow with the file kinds a run reviews, not with its file count — re-read on a
-   later run, they spend that again on text you already hold, context you need for the code itself.
-   So on a later run read only what you do NOT already have.
-   Each entry of the fresh context JSON's `instructionsCatalog` names in `items` the item numbers its
-   copy lists: open its `numberedPath` when you have read no copy of that `id` this review, or when
-   `items` names a number the copy you read did not list — a run without `--light` after one with
-   it, say, brings back the low-severity items.
-   A later run usually walks a subset of what you hold, but a file of a kind no earlier run
-   reviewed — a spec you added, say — brings items of its own.
-   Everything else IS fresh on every run and IS read again: the context JSON, the findings, and the
-   files under review.
+   **The rulebook is the walkers' to read, not yours.** What a fix needs of it comes by name:
+   the rules a run's findings cite, those items alone, in ONE call per run —
+   `node "{{SKILL_DIR}}/../codeReview/scripts/rules-for.cjs" --project="{{ROOT}}" --ids=<id#n,…>`
+   (the `rule` fields of the findings; a rule you already hold from an earlier run is not asked
+   for again) — and the whole checklist of a file's kind only where point 3 says so.
+   **Before you fix, check what you are about to change** — in ONE message: the Reads of the
+   lines every finding names (`file` + `lines`, with a few lines around them) and the Greps a
+   finding needs to be judged (who else calls it, where else the pattern stands). One finding per
+   message re-reads this whole conversation for each; a finding whose lines no longer say what it
+   quotes was already fixed by an earlier one — note it, change nothing.
    This is the ONLY permitted review method:
    - never review the diff manually, "quickly", or as a "sanity check";
    - never use any other review skill or tool;
-   - skill unavailable or crashing → end with the `error` JSON — do NOT review another way.
+   - the card's scripts or the skill unavailable or crashing → end with the `error` JSON — do NOT
+     review another way.
    Progress after run r of n's review: 10 + 80×r/n, rounded down.
 3. Fix the findings. In EVERY run — none is exempt —
    EVERY finding is fixed, severity irrelevant, 🔵 Missing Unit Test included, including the ones you
@@ -135,10 +132,10 @@ its fixes - in one run about 25 minutes and 20 million tokens - for a result it 
    Step 9 starts with the list step 6 left in `{{SESSION}}/review-report.md`: a finding rejected
    there stays rejected here, on the same ground.
    Every fix and every new spec you write obeys the same rulebook the code is reviewed against.
-   A reviewed file's checklist is its plan in the context JSON (`checklistPlans[file.plan].checklist`),
-   and the copies you read for the review already hold every item of it.
-   A file the review did not walk — the spec a 🔵 Missing Unit Test fix creates, any file you add —
-   gets its own before you write it: run
+   A finding's own rule you have from `rules-for.cjs` (point 2). A fix that goes beyond the lines
+   its finding names — a method rewritten, a template restructured — and every file the review did
+   not walk — the spec a 🔵 Missing Unit Test fix creates, any file you add — gets the whole
+   checklist of its kind before you write it: run
    `node "{{SKILL_DIR}}/scripts/match-instructions.cjs" --project="{{ROOT}}" --files="<project-relative path>"`
    and read the `rules` file it returns, the whole checklist of the file's `kind` item by item under
    `<id>#<n>` (files of one kind share it, so one you already read stays binding).
@@ -161,7 +158,9 @@ its fixes - in one run about 25 minutes and 20 million tokens - for a result it 
    parameter, and, when `{{FIXER_EFFORT}}` is not empty, that line first in its prompt. Hand a run's
    fixes over whenever it left more than a handful: the review's rulebook and bundles sit in YOUR
    context, and every fix you make yourself re-reads all of them. The prompt names the findings of
-   its files, the `rules` path of each file's kind, `{{ROOT}}` as the only place it writes, and a
+   its files (their ids, and the report path: the helper reads them itself with
+   `node "{{SKILL_DIR}}/../codeReview/scripts/findings-for.cjs" --report="<the report>" --ids=<ids>` —
+   never paste a finding's text), the `rules` path of each file's kind, `{{ROOT}}` as the only place it writes, and a
    marker file it writes last: `{{SESSION}}/review-fixes/run<r>-<k>.done`. Do not end your turn
    while they work: wait for each marker with
    `node "{{SKILL_DIR}}/../codeReview/scripts/wait-part.cjs" --path="<marker>"` (`PART_PENDING` →

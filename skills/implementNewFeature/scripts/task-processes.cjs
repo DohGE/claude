@@ -187,6 +187,55 @@ function listeners(port, platform = process.platform, exec = execFileSync) {
   }
 }
 
+// The listeners of several ports from ONE read of the OS's table. A cleanup asked once per
+// registered server - a whole `netstat -ano` each - so a task with a dev server, a mock server
+// and two leftovers read the same table four times before anything stopped.
+function listenersByPort(ports, platform = process.platform, exec = execFileSync) {
+  const wanted = [...new Set(ports.map(Number).filter((port) => port > 0))];
+  if (platform !== 'win32') return new Map(wanted.map((port) => [port, listeners(port, platform, exec)]));
+  const found = new Map(wanted.map((port) => [port, new Set()]));
+  try {
+    const out = exec('netstat', ['-ano'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    for (const line of out.split('\n')) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 5 || cols[0] !== 'TCP' || !/LISTENING/i.test(cols[3])) continue;
+      const port = Number((cols[1].match(/:(\d+)$/) || [])[1]);
+      if (found.has(port) && Number(cols[4]) > 0) found.get(port).add(Number(cols[4]));
+    }
+  } catch {
+    // no table: nothing listens as far as this call can tell
+  }
+  return new Map([...found].map(([port, pids]) => [port, [...pids]]));
+}
+
+// The command lines of several processes from ONE query ('' for a pid the OS will not name),
+// instead of one PowerShell start per pid.
+function commandLines(pids, platform = process.platform, exec = execFileSync) {
+  const wanted = [...new Set(pids.map(Number).filter((pid) => pid > 0))];
+  const out = new Map(wanted.map((pid) => [pid, '']));
+  if (!wanted.length) return out;
+  try {
+    if (platform === 'win32') {
+      const text = String(exec('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+        `Get-CimInstance Win32_Process -Filter '${wanted.map((pid) => `ProcessId=${pid}`).join(' OR ')}' | ForEach-Object { "$($_.ProcessId)\`t$($_.CommandLine)" }`],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) || '');
+      for (const line of text.split(/\r?\n/)) {
+        const m = line.match(/^(\d+)\t(.*)$/);
+        if (m && out.has(Number(m[1]))) out.set(Number(m[1]), m[2].trim());
+      }
+      return out;
+    }
+    const text = String(exec('ps', ['-o', 'pid=,args=', '-p', wanted.join(',')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }) || '');
+    for (const line of text.split('\n')) {
+      const m = line.match(/^\s*(\d+)\s+(.*)$/);
+      if (m && out.has(Number(m[1]))) out.set(Number(m[1]), m[2].trim());
+    }
+  } catch {
+    // the OS will not say
+  }
+  return out;
+}
+
 function stop(pid, platform = process.platform, exec = execFileSync) {
   if (pid === process.pid || pid === process.ppid) return false;
   try {
@@ -218,8 +267,9 @@ function kill({ root, port }, seams = {}) {
   const pids = (seams.listeners || listeners)(port);
   if (!pids.length) return [`NOT_RUNNING ${port}`];
   const lines = [];
+  const asked = seams.commandLine ? null : commandLines(pids);
   for (const pid of pids) {
-    const cmd = norm((seams.commandLine || commandLine)(pid));
+    const cmd = norm(asked ? asked.get(pid) || '' : seams.commandLine(pid));
     if (!cmd.includes(norm(root))) {
       lines.push(`NOT_OURS ${port} ${pid}`);
       continue;
@@ -236,9 +286,10 @@ function cleanup({ taskDir }, seams = {}) {
   if (!list.length) return ['NONE'];
   const lines = [];
   const kept = [];
+  const table = seams.listeners ? null : listenersByPort(list.filter((entry) => !PROTECTED_PORTS.has(entry.port)).map((entry) => entry.port));
   for (const entry of list) {
     if (PROTECTED_PORTS.has(entry.port)) continue;
-    const pids = (seams.listeners || listeners)(entry.port);
+    const pids = table ? table.get(Number(entry.port)) || [] : seams.listeners(entry.port);
     if (!pids.length) lines.push(`NOT_RUNNING ${entry.port}`);
     let left = false;
     for (const pid of pids) {
@@ -274,4 +325,4 @@ if (require.main === module) {
   })();
 }
 
-module.exports = { parseArgs, register, start, wait, kill, cleanup, listeners, stop, commandLine, answers, WAIT_SLICE_MS };
+module.exports = { parseArgs, register, start, wait, kill, cleanup, listeners, listenersByPort, stop, commandLine, commandLines, answers, WAIT_SLICE_MS };

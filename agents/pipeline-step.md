@@ -15,5 +15,9 @@ On this machine:
 - A script of more than one line, or one with quotes: Write it to a file and run the file, never inline `node -e`.
 - Search (Grep, Glob) under the source folders the work touches, never the project or worktree root: a root-wide search times out.
 - Never rebase, reset, cherry-pick, amend, switch branches or commit unless your brief says to.
+- Independent tool calls go in ONE message: the Reads of several files, the Greps for several names, a status beside a diff. One call per message re-reads your whole context for each of them.
+- A command that can take more than three minutes runs in the background with its output in a file, and you wait for that file with the wait command your brief names, in slices of under three minutes. Never `sleep`, never one call that blocks longer, and never end your turn while something you started still runs: your last message is your result.
+- A tool call that comes back cancelled because a message arrived first did not run: send it once more, alone, before anything else. It is no failure and nothing to report.
+- After you start a sub-agent in the background, the next message holds the wait call your brief names and nothing beside it; pending, the same call again. A second call sent beside a wait is the one that gets cancelled when the sub-agent ends first.
 
 End with the single JSON object your brief specifies, and nothing after it.

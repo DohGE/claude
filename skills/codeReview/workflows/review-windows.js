@@ -36,12 +36,19 @@ const targets = (A.targets || []).map((t) => {
 // The first batch rides with the brief's Read; a walker started again reads the brief alone.
 const promptOf = (w, again) => `Read ${w.brief} and follow it.${!again && w.first.length ? ` In the same message Read its first batch too:\n${w.first.map((r) => `- ${r}`).join('\n')}` : ''}`
 
-// A stopped walker is started once more: it skips every part already on disk.
+// A stopped walker is started once more: it skips every part already on disk. One stopped by a
+// rate limit halves the lanes first.
+let limit = 0
 async function walk(t, w) {
   let line = ''
   for (let k = 0; k < 2; k++) {
-    line = last(await agent(promptOf(w, k), spawn(w, `${t.name}window ${w.n}/${t.windows.length}: files ${w.files}${k ? ' (again)' : ''}`, 'Windows')))
+    try {
+      line = last(await agent(promptOf(w, k), spawn(w, `${t.name}window ${w.n}/${t.windows.length}: files ${w.files}${k ? ' (again)' : ''}`, 'Windows')))
+    } catch (e) {
+      line = `stopped: ${(e && e.message) || e}`
+    }
     if (line.startsWith('WINDOW DONE')) return { window: w.n, files: w.files, ok: true, reply: line }
+    if (/rate.?limit|\b429\b|overloaded/i.test(line) && limit > 1) log(`rate limit: ${(limit = Math.ceil(limit / 2))} lane(s) from now on`)
   }
   return { window: w.n, files: w.files, ok: false, reply: line || 'no reply' }
 }
@@ -77,8 +84,11 @@ const aheadOf = (j, path = new Set()) => {
 }
 const before = (a, b) => aheadOf(a) > aheadOf(b) || (aheadOf(a) === aheadOf(b) && a.w.cost > b.w.cost)
 const next = () => jobs.reduce((best, j) => (j.state === 'pending' && ready(j) && (!best || before(j, best)) ? j : best), null)
-const lane = async () => {
+const lane = async (k) => {
+  // The first walker writes the prompt cache the others then read.
+  if (k && warm) await warm
   for (;;) {
+    if (k >= limit) return
     const j = next()
     if (!j) {
       if (!jobs.some((x) => x.state === 'pending')) return
@@ -94,8 +104,10 @@ const lane = async () => {
   }
 }
 const lanes = Math.max(1, Math.min(Number(A.lanes) || 1, jobs.length))
+limit = lanes
+const warm = A.warmMs > 0 && typeof setTimeout === 'function' ? new Promise((r) => setTimeout(r, A.warmMs)) : null
 log(`${jobs.length} window(s) of ${targets.length} target(s), ${lanes} at a time`)
-await parallel(Array.from({ length: lanes }, () => lane))
+await parallel(Array.from({ length: lanes }, (_, k) => () => lane(k)))
 
 // Of the windows only the ones not done: one that ended well is a count.
 return {

@@ -93,163 +93,107 @@ Without that tool, re-read the file or re-run the command with narrower output.
   has been told where it is and why.
 - One part stopping stops the climb: the parts above it stay where they are (`waiting`).
 
-## Step 1 — Parse the arguments
+## Step 1 — The plan
 
-`SKILL_DIR` = this skill's base directory. `FIXPR` = `<SKILL_DIR>/../fixPr` (the scripts and the
+`SKILL_DIR` = this skill's base directory. `FIXPR` = `<SKILL_DIR>/../fixPr` (`restack.cjs` and the
 conflict agent's brief live there). `PROJECT` = the current working directory, unless `--project=`.
 
-Strip the flags first, wherever they sit:
-- `--base=<branch>` → the bottom's base; without it, the bottom's pull request names it.
-- `--no-onto-base` → `ONTO_BASE=no`: the bottom stays where it is; only the parts above it are
-  put back on each other.
-- `--resume` → the previous climb stopped at a part that has landed since (its conflict agent, or
-  the user, pushed it), or at a gate that timed out (that part moves again): Step 3 with
-  `--resume=yes`, Step 2 skipped.
-- `--start=<part>` with `--parent-old-tip=<sha>` → start a climb at that part by hand. The script refuses
-  a `<sha>` that part is not built on (not its ancestor), before any worktree.
-- `--dry-run` → Step 2 only.
-- `--no-push` → `PUSH=no`; `--no-gate` → `GATE=no` (say in the summary that nothing was built). With
-  no gate the script merges no conflict itself either: append, JSON-key and import merges are proved
-  by the gate, so `--auto-resolve` follows `--gate`, and every conflict goes to the conflict agent.
+Deferred tools you may need (`SendMessage`, `TaskStop`, the headroom retrieve tool) are loaded in ONE
+`ToolSearch` call now (`select:SendMessage,TaskStop,mcp__headroom__headroom_retrieve`, leaving out a
+name your tool list lacks), never in the middle of the run.
 
-What remains is the stack, verbatim: one branch (the rest is read from GitHub) or the whole stack
-bottom-first, split on `;` or `,`. Nothing → stop and say, in Polish, that the skill needs a branch
-(`/doh:restack DPXN-1-part-2`).
+    node "<SKILL_DIR>/scripts/restack-run.cjs" --action=plan --project="<PROJECT>" --args="<the arguments, verbatim>" --language=<language of this conversation>
 
-## Step 2 — The plan
+Never strip or map the flags yourself. The script reads the argument line - `--base=<branch>` (the
+bottom's base; without it the bottom's pull request names it), `--no-onto-base` (the bottom stays,
+only the parts above it are put back on each other), `--resume` (the previous climb stopped at a
+part that has landed since, or at a gate that timed out), `--start=<part>` with
+`--parent-old-tip=<sha>` (start at that part by hand), `--dry-run` (the plan only), `--no-push`,
+`--no-gate` (nothing is built, and no conflict is merged by the script: every one goes to the
+agent); what remains is the stack: one branch (the rest is read from GitHub) or the whole stack
+bottom-first - keeps the run (`restack-run.json` in `<PROJECT>/.claude/doh/restack-checks/`), and
+runs the preflight (`preflight.cjs`: `origin` answers without a prompt, `user.name`/`user.email`
+are set, the GitHub token works, and with a gate the main checkout's `node_modules` is complete)
+and the plan (`restack.cjs --action=plan`).
 
-    node "<FIXPR>/scripts/restack.cjs" --action=plan --project="<PROJECT>" --stack="<stack>" [--base=<base>] --push=<yes|no> --gate=<yes|no>
+It prints what the user is told, in Polish: the stack bottom-first with its base and pull request
+numbers, the pairs that already sit on each other and the ones to move, every warning - or why
+nothing can start (no branch given; a failed preflight, each check with its fix, every command in
+it verbatim; a stack of one branch with no pull request). Show that text as it is. A warning that
+commits are "already in" the base (a parent squash-merged under the bottom) is expected: the climb
+moves only the commits after them. On 2026-11-18 a missing identity made a move stop as a
+"conflict" with no conflicting file, and an unreachable origin surfaced only as a refused push.
 
-It runs the preflight first (`preflight.cjs`): `origin` answers `git ls-remote` without a prompt,
-`user.name`/`user.email` are set (every move is a rebase that commits), the GitHub token works, and,
-with `--gate=yes`, the main checkout's `node_modules` is there and complete. Its answer is `preflight`.
-Under `--dry-run` pass `--push=no --gate=no`: an unreachable origin is then a warning, and the
-plan is still answered beside a failed check.
-`preflight.ok` false → stop here, before anything moves: report each `errors[]` entry that starts
-with `preflight` in Polish, with its fix - every command in it verbatim, e.g. `git config --global
-credential.credentialStore dpapi` or one login from a normal terminal for an origin Git Credential
-Manager cannot reach from this process - and tell the user to start again once it is fixed. On
-2026-11-18 a missing identity made a move stop as a "conflict" with no conflicting file, and an
-unreachable origin surfaced only as a refused push.
+The last line (FIXED IDENTIFIER) says what follows: `NEXT climb` → Step 2; `NEXT stop` → stop here
+(`--dry-run` always ends so).
 
-Tell the user, in Polish, the stack bottom-first with its base (`master ← part-1 ← part-2 ← …`),
-the pull request number of each part (`prs`), which pairs already sit on each other (`ok`) and which
-do not (`broken`), and every warning. A warning that commits are "already in" the base (a parent
-squash-merged under the bottom) is expected: the climb moves only the commits after them. A stack
-of one branch with no pull request → stop: the user
-gives the stack and `--base` by hand. **`--dry-run` stops here.**
-
-## Step 3 — The climb
+## Step 2 — The climb
 
 Run (Bash, `run_in_background: true`):
 
-    node "<FIXPR>/scripts/restack.cjs" --action=stack --project="<PROJECT>" --stack="<stack>" [--base=<base>] --onto-base=<yes|no> --checks-dir="<PROJECT>/.claude/doh/restack-checks" --push=<yes|no> --gate=<yes|no> --language=<language of this conversation> --preflight=<no after Step 2, yes otherwise> [--resume=yes | --start=<part> --parent-old-tip=<sha>]
+    node "<SKILL_DIR>/scripts/restack-run.cjs" --action=climb --project="<PROJECT>"
 
-(Step 2 already ran the preflight; a climb started without it - `--start` by hand - runs it here and
-answers a failed one with `preflight` and its `errors`, moving nothing: stop as Step 2 says.)
+It starts `restack.cjs --action=stack` with the kept run's settings - you retype nothing, after a
+conflict agent either. Each part gets a worktree (`worktree.cjs`: a branch the user has checked out
+is moved on `doh-fixpr/<branch>` and pushed to its pull request), is moved with `rebase --onto` -
+its own commits only - and is checked by the project's gate when the move changed the code under
+it (a gate already green on the same tree is reused). A bottom whose parent pull request was
+squash-merged into the base moves off that parent's last commit, never replaying it. Conflicts
+where both sides only appended (translation keys, enum members, exports), and conflicts held in an
+import block alone, are merged by the script and proved by that gate - never without one. A part
+already on its parent and on origin moves nothing.
 
-Each part gets a worktree (`worktree.cjs`: a branch the user has checked out is moved on
-`doh-fixpr/<branch>` and pushed to its pull request), is moved with `rebase --onto` - its own
-commits only - and is checked by the project's gate when the move changed the code under it (a
-gate already green on the same tree is reused). A bottom whose parent pull request was
-squash-merged into the base moves off that parent's last commit, never replaying it (`squashed`).
-Conflicts where both sides only appended (translation keys, enum members, exports), and conflicts
-held in an import block alone (`import { … } from '…'`: the base's names, minus what a side removed,
-plus what a side added), are merged by the script and proved by that gate - never without one:
-`--auto-resolve` follows `--gate` unless given (`autoResolved`: `json-keys`,
-`both-insertions`, `imports`). A part already on its parent and on origin moves nothing: `noop`. A
-climb first checks that git can write commits (`user.name`, `user.email`); without them it stops
-before any worktree, with an `errors` entry that names what is missing. The JSON:
+When its completion notification arrives, its output is what the user is told about the climb
+(show it as it is) and ends with (FIXED IDENTIFIERS):
 
-- `stack`, `base`, `prs`; `resumedAfter` with `--resume=yes` (`retried`: the timed-out part moved again);
-- `parts[]`, one per part it reached, bottom-up: `branch`, `parent`, `status`, `commit` (new sha),
-  `oldTip` (where it stood before), `rebased`, `pushed`, `gate` (verdict), `redSteps`, `timedOutSteps`,
-  `conflictFiles` (the first 10), `conflictCount`, `oldParentTip`, `autoResolved`, `squashed`
-  (`commits` of a squash-merged parent left out), `worktree` (kept only when it did not land),
-  `agentPrompt` / `agentPromptErrors` (a conflict, or a red gate after a clean move: `mode: adapt`),
-  `reason` (a `noop`: why nothing moved), `warnings`, `errors`;
-- `waiting[]` — the parts above a stop, untouched;
-- `errors[]` at the top level — a stop that is not a part's own: above all "The main checkout's
-  node_modules disappeared while removing …" (or "went from N to M entries"), checked after every
-  part's worktree is taken down.
+- `NEXT summary` → Step 4: every part landed, or the climb stopped at one in a way the summary
+  explains (a red gate with its error files, a gate that timed out twice, a rejected push, an error).
+- `NEXT agent`, with a line `AGENT <json>` before it → Step 3: a conflict, or a part whose move went
+  through and whose gate is red on what the parts below changed.
+- `NEXT stop` → stop with the text: the main checkout's `node_modules` is gone (the user runs the
+  install the text names in their checkout, then `/doh:restack --resume`; never run it yourself), a
+  failed preflight, or a climb that could not start (a missing git identity, an old tip the part is
+  not built on).
 
-Act on the top-level `errors[]` first: a lost main `node_modules` → stop, every part above it
-`waiting`. Tell the user, in Polish and as the first line, that their checkout's `node_modules` is
-gone and that they must run the install the error names in their checkout; after that, Step 3 again
-with `--resume=yes` climbs on above the last landed part. Never run the install yourself.
+## Step 3 — A conflict
 
-Act on the LAST part:
-
-- no part, and an `errors` entry → stop with it: a missing git identity (tell the user the two
-  `git config --global` commands it names), or an old tip the part is not built on (ask for the right one).
-- every part `landed` or `noop` → Step 5. A `noop` is no failure: the part already sat on its parent
-  and origin had it; its worktree is gone like a landed part's.
-- `conflict` → Step 4.
-- `gate-red` with `mode: adapt` → Step 4: the move went through and the part's gate is red on what
-  the parts below changed; the same agent adapts it (its brief says how).
-- `gate-red` without it → stop. Name each red step with its `errorsPath`; the worktree stays for the user.
-- `gate-timeout` → stop, no agent: every failed step timed out twice (`timedOutSteps[]`), so the
-  move is not proven and not red. The part is back where it was, its worktree gone. Name each step
-  with its `logPath`; `/doh:restack --resume` moves it again later.
-- `push-rejected` → stop. Somebody pushed to that branch during the climb; say so.
-- `error` → stop with its `errors` (a missing `user.name`/`user.email` is named there, never as a
-  conflict).
-
-## Step 4 — A conflict
-
-The climb has already rendered the conflict agent's brief: the stopped part's `agentPrompt`. Never
-render or assemble it yourself. `agentPrompt` null → stop and report its `agentPromptErrors`. Then
-spawn it (Agent tool, `subagent_type: "doh:pipeline-worker"` when your Agent tool lists that type,
-else `general-purpose`, background):
-
-    Your complete instructions are in the file <agentPrompt>. Read it in full with the Read tool
-    before doing anything else, then follow it exactly. It is already resolved: every path,
-    branch and setting it names is final. You resolve the conflicts of moving branch <branch>
-    (pull request #<number>) onto its landed parent <parent>, bring its gate green, push, and end
-    with the single JSON object it specifies.
+The `AGENT <json>` line is the conflict agent's call, complete: spawn it (Agent tool) with its
+`subagent_type` (its `fallback` when your Agent tool does not list that type), `description`,
+`prompt` and `run_in_background`, as they are. The climb rendered the brief and the script wrote
+the prompt: never render, assemble or reword either.
 
 Wait for its notification; never predict it. It ends with one JSON object:
 
-- `{"type":"result", …}` → Step 3 again with `--resume=yes` in place of `--start` and
-  `--parent-old-tip`, nothing else changed: it takes the landed part's worktree down and climbs on
-  above it from where that part stood before (`restack-state.json` in the checks folder). An answer
-  with `resumedAfter` and no `parts` (the stopped part was the top) → Step 5.
+- `{"type":"result", …}` → Step 2 again, with `--agent=<that agent's id>` added: the script takes
+  the landed part's worktree down, climbs on above it from where that part stood before, and reads
+  the agent's result for the summary.
 - `{"type":"error", …}` whose report ends in a choice (A/B) → ask the user that question
   (AskUserQuestion, in Polish, the agent's options as the options), then send the answer to the
   same agent (SendMessage, to its id). It resumes from the rerere record of what it already
   settled and ends again with one JSON object.
-- any other `error` → stop; report it with the worktree's path (`gate: "timeout"`: as a timeout, not red).
+- any other `error` → report it with the worktree's path (`gate: "timeout"`: as a timeout, not
+  red), then Step 4 for what did land.
 
-## Step 5 — Check and summary (Polish)
+## Step 4 — Check and summary (Polish)
 
-    node "<FIXPR>/scripts/restack.cjs" --action=plan --project="<PROJECT>" --stack="<stack>" [--base=<base>] --preflight=no
+    node "<SKILL_DIR>/scripts/restack-run.cjs" --action=summary --project="<PROJECT>"
 
-`broken` must be empty now; any pair in it goes into the summary with its `command`.
+It verifies the stack once more (a pair still not on each other goes into the summary with its
+command) and prints the summary from what the climbs left: the stack, one row per part (the pull
+request, old tip → new commit, how it moved, the gate's verdict - a gate whose commands passed and
+ran no unit test is never called green - and whether it was pushed), every part that did not land
+with why and its worktree, the parts left waiting, the branches moved on `doh-fixpr/<branch>` with
+the `git pull --rebase` their checkout needs, and every warning. Your final message is that text
+as it is, followed only by what no file holds. The same text is in the file its `SUMMARY_FILE <path>`
+line names: Read that when the output looks cut, never run the script again for it.
 
-With `PUSH=yes` and at least one part pushed, start in the background (Bash,
-`run_in_background: true`) what CI says about the pushed tips:
+A line `CI <command>` (only when parts were pushed): run that command in the background (Bash,
+`run_in_background: true`) in the SAME message, and do not wait for it - the summary already says
+"CI sprawdzane w tle". When its notification arrives, print the one section and nothing else:
 
-    node "<FIXPR>/scripts/ci-status.cjs" --project="<PROJECT>" --branches="<the pushed parts, ;-separated>" --timeout-min=15 --out="<PROJECT>/.claude/doh/restack-checks/ci-status.json"
+    node "<SKILL_DIR>/scripts/restack-run.cjs" --action=summary --project="<PROJECT>" --only=ci
 
-It waits until no status or check run of those commits is pending, never past `--timeout-min`, and
-gives each part's `state` (`success`, `failure`, `pending` when CI still runs at the timeout, `none`)
-with, for a red one, `failed[]`: the check's name, link and decisive lines (a Jenkins build's
-TypeScript errors, `FAIL <spec>`, test totals, `ERROR:` lines from its console). Write the summary
-when it ends. A green gate is the plugin's verdict; CI is the pull request's.
-
-Then one summary, and nothing else:
-- the stack, bottom-first, with its base;
-- one row per part: the pull request, `oldTip` → `commit` (short shas), how it moved (not at all:
-  `noop`, with its `reason`; rebased with no conflict, off a squash-merged parent - `squashed.commits` left out - conflicts
-  merged by the script - `autoResolved` - or by the conflict agent, with its `resolvedFiles`), the
-  gate verdict (reused when its warning says so; `green-no-tests` means every command passed and no
-  unit test ran - say so, never "green"), whether it was pushed, and what CI said (green, red with
-  at most a few decisive lines and the link, or still running);
-- every part that did not land, with why, its worktree and what the user can do;
-- `waiting` parts, left where they were;
-- every branch moved on `doh-fixpr/<branch>` because the user had it checked out (a warning of its
-  part): `git pull --rebase` in that checkout;
-- every warning not reported yet.
+A green gate is the plugin's verdict; CI is the pull request's.
 
 Then stop. Do not offer to merge or to open a pull request.
 
@@ -258,6 +202,7 @@ Then stop. Do not offer to merge or to open a pull request.
 | Excuse | Reality |
 |---|---|
 | "One `git rebase --onto` per branch is quicker by hand" | It is what took 25 calls on 2026-11-06, and a hand-made force-push script is what the classifier refused. The script leases every push and gates every move. |
+| "I will map the flags, type the climb or write the summary myself" | `restack-run.cjs` reads the argument line, keeps the run, decides what follows each climb and prints the plan and the summary. Done by hand, each of those was a call to type and a decision to get wrong, once per part. |
 | "I will render the brief again / copy the conflicting files into it" | The climb rendered it from its own JSON (`agentPrompt`). On 2026-11-10 copying 29 paths by hand cost output tokens and invited a dropped one. |
 | "I will take the worktree down and pass `--start` and the old tip myself" | `--resume=yes` does both from the state file, in one call, with no sha copied. |
 | "The conflict looks small, I will fix it" | The conflict agent resolves it in the worktree, with the gate after it. You never read the file. |

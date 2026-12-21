@@ -6,6 +6,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { usageReader, ensureStableRelay } = require('./usage.cjs');
 const { manualCommand, launchOrchestrator } = require('./launch-orchestrator.cjs');
+const prFlow = require('./pr-flow.cjs');
+const { prOpen, taskFinished, runFinished } = require('./run-status.cjs');
 // The session holds auth.json — the user's real credentials — and SKILL.md asks the
 // orchestrator to write the catch-all .gitignore next to it by hand. Doing it here too
 // costs nothing and removes the one prose step whose omission would let step 6's
@@ -156,14 +158,16 @@ const STATE_FIELDS = new Set(['taskId', 'step', 'status', 'enabled', 'progress',
 const ENV_QUESTION = /^(backend|chrome|login)\d*$/i;
 // A ticket for /api/e2e-login: how long it lives. It is spent by its first use either way.
 const LOGIN_TICKET_MS = 2 * 60 * 1000;
-// What the "Create pull request" button leaves in the task's folder: an orchestrator that was not
-// listening when it was pressed finds it there.
-const PR_REQUEST_FILE = 'pr-request.json';
+// What the "Create pull request" button leaves in the task's folder: what the flow it starts
+// (pr-flow.cjs) is run from.
+const PR_REQUEST_FILE = prFlow.REQUEST_FILE;
 // A task's pull request: `requested` is the server's own, set when the button is pressed; the
-// rest are what the orchestrator reports once the flow ran. `requested`, `created` and `exists`
-// keep the button from asking twice.
+// rest are what the flow reports once it ran. `requested`, `created` and `exists` keep the button
+// from asking twice - and `requested` never outlives its flow (settlePr).
 const PR_REPORTED = ['created', 'exists', 'failed'];
 const PR_OPEN = ['requested', 'created', 'exists'];
+// How often a running pull request flow is looked at.
+const PR_POLL_MS = 1000;
 
 // One task is one feature on one branch with its own eight-step pipeline, its own
 // artifacts under tasks/<id>/ and its own sub-agents. A run holds one or more.
@@ -291,6 +295,8 @@ function prRecordOf(raw) {
   if (urls.length) Object.assign(out, { url: urls[0], urls });
   if (raw.reason) out.reason = text(raw.reason, MAX_CHAT_TEXT);
   if (raw.commit) out.commit = brief(raw.commit, 200);
+  // What became of the task's worktree once its pull request was open: `removed`, or `kept: <why>`.
+  if (raw.worktree) out.worktree = brief(raw.worktree, 300);
   return out;
 }
 // One line of a step's log: an answer of a paragraph is still one entry the eye can take in.
@@ -343,8 +349,8 @@ function agentsOf(raw, models) {
 }
 
 // The review step runs /doh:codeReview one to three times, and the form sets the flags of
-// every run. They are read from that skill's own SKILL.md, whose "Strip the flags FIRST"
-// list is what the skill actually honours, and read per request, so a flag added or
+// every run. They are read from that skill's own SKILL.md, whose "What the flags do" list
+// (Step 1) is what the skill tells its user it takes, and read per request, so a flag added or
 // renamed there reaches the form without this file being touched. A copy kept here would
 // go stale the way the hardcoded model list did, and a stale flag is worse than a missing
 // one: codeReview takes a word it does not know for a branch name. The description is the
@@ -385,17 +391,21 @@ function readReviewFlags() {
   for (const m of readme.matchAll(/^\| `\/codeReview(?: \[target\])? (--[a-z][\w-]*)` \| (.+) \|$/gm)) {
     rows.set(m[1], m[2]);
   }
-  const start = skill.search(/^2\. Strip the flags FIRST/m);
+  const start = skill.search(/^ {3}What the flags do\b/m);
   if (start === -1) return null;
   const end = skill.indexOf('\n3. ', start);
   const flags = [];
-  // A bullet with the lines indented under it.
+  // A bullet: the flags it names (`--no-static` / `--static-types` share one), a dash, and their
+  // text with the lines indented under it.
   for (const m of skill.slice(start, end === -1 ? undefined : end)
-    .matchAll(/^ {3}- `(--[a-z][\w-]*)(=[^`]*)?` → (.*(?:\n {5}.*)*)/gm)) {
-    // A switch has nowhere to put a value, and the one flag that takes one, --project, is
-    // the pipeline's own: the review agent always points it at the task's worktree.
-    if (m[2] || flags.some(f => f.name === m[1])) continue;
-    flags.push({ name: m[1], description: flagText(rows.get(m[1]), m[3]) });
+    .matchAll(/^ {3}- ((?:`--[^`]+`(?:, | \/ )?)+) — (.*(?:\n {5}.*)*)/gm)) {
+    for (const f of m[1].matchAll(/`(--[a-z][\w-]*)(=[^`]*)?`/g)) {
+      // A switch has nowhere to put a value, so a flag that takes one is not the form's to set.
+      // --project, the pipeline's own (the review agent always points it at the task's worktree),
+      // is not in that list at all.
+      if (f[2] || flags.some(x => x.name === f[1])) continue;
+      flags.push({ name: f[1], description: flagText(rows.get(f[1]), m[2]) });
+    }
   }
   return flags;
 }
@@ -739,6 +749,11 @@ function createApp(sessionDir, opts = {}) {
         if (step && step.status === 'in_progress') {
           pushLog(step, `Question ${brief(t.question.id, 40)} dropped on resume: the agent that asked it ended with its session`);
           step.currentOperation = 'Resuming in a new session';
+          // Kept for the agent that takes the step over (task-info.cjs `step.droppedQuestion`): it
+          // checks that one thing first, instead of working its way back to the same question
+          // through everything that led the first agent to it.
+          step.droppedQuestion = { id: String(t.question.id || ''), text: String(t.question.text || ''),
+            options: Array.isArray(t.question.options) ? t.question.options.map(String) : [] };
         }
         t.question = null;
         t.questionSeq = (t.questionSeq || 0) + 1;
@@ -755,9 +770,13 @@ function createApp(sessionDir, opts = {}) {
     } catch (_e2) { /* best effort: a fresh start still beats refusing to run */ }
     state = initialState(starterSession);
   }
+  // A server on a run means the run is in use: one the user closed (`closedAt`, set by a shutdown)
+  // is open again - `resume-run.cjs --resume <stamp>` is how a closed run comes back.
+  const reopened = !!state.closedAt;
+  delete state.closedAt;
   // The page polls the file's content, not this process's memory, through the next update only -
   // a dropped question must not come back if the server dies again before one arrives.
-  if (droppedQuestions) persist();
+  if (droppedQuestions || reopened) persist();
 
   // Each task's orchestrator as this process has seen it: { session, listening, seen, gone }.
   // Not persisted - only a poll proves a session alive, and none has reached a server that
@@ -962,7 +981,21 @@ function createApp(sessionDir, opts = {}) {
     return files;
   }
 
+  // A pull request is the end of its task, and a run whose every sent task has ended is over
+  // (run-status.cjs): resume-run.cjs and the session hooks read both off the file, so they are
+  // kept in it - and taken back when a task is sent into a run that was over.
+  function markFinished() {
+    const now = new Date().toISOString();
+    for (const t of state.tasks) {
+      if (prOpen(t)) t.finishedAt = t.finishedAt || now;
+      else delete t.finishedAt;
+    }
+    if (runFinished({ tasks: state.tasks })) state.finishedAt = state.finishedAt || now;
+    else delete state.finishedAt;
+  }
+
   function persist() {
+    markFinished();
     fs.mkdirSync(sessionDir, { recursive: true });
     // Write-then-rename, never write in place: the file is rewritten on every
     // single state update, so a process killed mid-write would leave truncated
@@ -1033,6 +1066,8 @@ function createApp(sessionDir, opts = {}) {
     }
     if (body.question !== undefined) {
       task.question = body.question;
+      // A question asked anew is the fresh agent's own: the dropped one has done its work.
+      if (body.question) for (const st of task.steps || []) delete st.droppedQuestion;
       // Monotonic, server-owned: the UI keys its re-render on this counter, so a
       // sub-agent that reuses a question id still gets a fresh, unlocked panel.
       task.questionSeq = (task.questionSeq || 0) + 1;
@@ -1130,6 +1165,7 @@ function createApp(sessionDir, opts = {}) {
   }
 
   const answers = new Map();   // taskId -> queued answers
+  const queuedAt = new WeakMap();   // a queued answer -> when it was queued
   const waiters = [];          // {taskId|null, waiterId|null, resolve, timer}
   // What a parked poll resolves with when a newer waiter of its task took the task over.
   const SUPERSEDED = Symbol('superseded');
@@ -1154,7 +1190,30 @@ function createApp(sessionDir, opts = {}) {
       w.resolve(a);
       return;
     }
+    queuedAt.set(a, Date.now());
     queueFor(a.taskId).push(a);
+  }
+
+  // A task nobody drives. The page showed `closed` in a chip of the side rail and nothing
+  // else: a user who answered a question, or left a step running overnight, watched a pipeline
+  // that looked busy and was dead - one run sat on "Creating the pull request" for a day, and
+  // answers given to a closed session waited until somebody noticed the chip. Two cases are a
+  // stall, both only with no live session behind the task: an answer that has waited longer than
+  // a session takes to come back between two polls, and a step still `in_progress`. The page turns
+  // either into a banner with the "Open session" button (GET /api/state `stalled`).
+  const stallAnswerMs = opts.stallAnswerMs !== undefined ? opts.stallAnswerMs : 60 * 1000;
+  function stalledOf(task) {
+    if (!task.step1Submitted || task.finishedAt) return null;
+    const status = orchestratorStatus(task);
+    if (status !== 'closed' && status !== 'none') return null;
+    const queue = answers.get(task.id) || [];
+    const oldest = queue.length ? queuedAt.get(queue[0]) || 0 : 0;
+    if (queue.length && Date.now() - oldest >= stallAnswerMs) {
+      return { reason: 'answer', since: new Date(oldest).toISOString(), answers: queue.length };
+    }
+    if (!(task.steps || []).some(s => s.status === 'in_progress')) return null;
+    const sign = live.get(task.id);
+    return { reason: 'work', since: new Date((sign && sign.seen) || startedAt).toISOString(), answers: queue.length };
   }
 
   // The parked polls of a task's older waiters, ended for the one that took the task over.
@@ -1226,6 +1285,47 @@ function createApp(sessionDir, opts = {}) {
     });
   }
 
+  // "Create pull request" is this server's own work: it starts the flow as a process of its own
+  // (pr-flow.cjs) and looks at it until it left its result. No session has to be listening - until
+  // 0.39 the button only left an answer for the task's orchestrator, and with none behind it (a
+  // run resumed at its summary) the press was lost and `requested` then refused every later one.
+  // `startPrFlow` is null in the tests, which must never commit or push; main() passes the real one.
+  const startPrFlow = opts.startPrFlow || null;
+  const settlePrFlow = opts.settlePrFlow || prFlow.settle;
+  const prWatch = new Map();   // taskId -> timer
+  function settlePr(task) {
+    if (!task.pr || task.pr.status !== 'requested') return true;
+    let result;
+    try {
+      result = settlePrFlow(taskDir(task.id));
+    } catch (e) {
+      result = { status: 'failed', reason: `the pull request flow left no readable result (${e.message}) - press "Try again"` };
+    }
+    if (!result) return false;
+    task.pr = prRecordOf(prFlow.recordOf(result));
+    persist();
+    // The task's session, when one listens, says the outcome in its terminal - and after a red
+    // gate it is the one the user asks for a fix.
+    pushAnswer({ kind: 'summary', decision: 'pr_done', taskId: task.id, pr: task.pr });
+    return true;
+  }
+  function watchPr(task) {
+    if (prWatch.has(task.id)) return;
+    const timer = setInterval(() => {
+      const now = findTask(task.id);
+      if (now && !settlePr(now)) return;
+      clearInterval(timer);
+      prWatch.delete(task.id);
+    }, opts.prPollMs || PR_POLL_MS);
+    if (timer.unref) timer.unref();
+    prWatch.set(task.id, timer);
+  }
+  // A flow the server before this one started: still running (it is detached), ended with its
+  // result on disk, or dead with its server - never a `requested` that stays for good.
+  for (const t of state.tasks) {
+    if (t.pr && t.pr.status === 'requested' && !settlePr(t)) watchPr(t);
+  }
+
   const server = http.createServer(async (req, res) => {
     // Outside the try this was a way to kill the run from a browser address bar:
     // `GET ////` makes the URL parser throw, the async handler rejects, and an unhandled
@@ -1253,7 +1353,8 @@ function createApp(sessionDir, opts = {}) {
         const orchestrators = Object.fromEntries(state.tasks.map(t => [t.id, orchestratorView(t)]));
         const usage = Object.fromEntries(state.tasks.filter(t => t.orchestrator && t.orchestrator.session)
           .map(t => [t.id, readUsage(t.orchestrator.session)]));
-        return sendJson(res, 200, { ...state, project: projectKey, models, orchestrators, usage });
+        const stalled = Object.fromEntries(state.tasks.map(t => [t.id, stalledOf(t)]).filter(([, s]) => s));
+        return sendJson(res, 200, { ...state, project: projectKey, models, orchestrators, usage, stalled });
       }
       if (req.method === 'POST' && url.pathname === '/api/state') {
         const body = JSON.parse(await readBody(req, res) || '{}');
@@ -1336,10 +1437,9 @@ function createApp(sessionDir, opts = {}) {
           pushAnswer(answer);
           return sendJson(res, 200, { ok: true });
         }
-        // The summary screen's "Create pull request", for the task on screen. The server stays up:
-        // the task's orchestrator commits, pushes and opens the pull request, then reports it back
-        // as `pr`. A request file in the task's folder keeps the ask for an orchestrator that is
-        // not listening right now (SKILL.md, Final summary).
+        // The summary screen's "Create pull request", for the task on screen. The server stays up
+        // and starts the flow itself (pr-flow.cjs): commit, push, pull request, then the task's
+        // processes stopped and its worktree removed. The request file is what the flow runs from.
         if (body.kind === 'summary' && body.decision === 'create_pr') {
           if (!task.summary) {
             return sendJson(res, 409, { error: 'the task has not finished its pipeline - there is nothing to open a pull request for yet' });
@@ -1351,14 +1451,22 @@ function createApp(sessionDir, opts = {}) {
           fs.mkdirSync(taskDir(task.id), { recursive: true });
           fs.writeFileSync(path.join(taskDir(task.id), PR_REQUEST_FILE), JSON.stringify({
             requestedAt: new Date().toISOString(), taskId: task.id, branch: task.branch, base: task.base || null,
-            root: task.root || null, commitMessage: (task.step1 && task.step1.commitMessage) || '',
+            root: task.root || null, project: projectDir, commitMessage: (task.step1 && task.step1.commitMessage) || '',
             finalStatus: String(task.summary.finalStatus || ''),
             // A split task names its part branches after the form's branch, not the last part's.
             taskSplit: (task.step1 && task.step1.taskSplit) || '', splitBranch: (task.step1 && task.step1.branch) || ''
           }, null, 2));
           task.pr = { status: 'requested', at: new Date().toISOString() };
           persist();
-          pushAnswer({ kind: 'summary', decision: 'create_pr', taskId: task.id });
+          if (startPrFlow) {
+            try {
+              startPrFlow({ taskDir: taskDir(task.id) });
+              watchPr(task);
+            } catch (e) {
+              task.pr = prRecordOf({ status: 'failed', reason: `the pull request flow did not start (${e.message})` });
+              persist();
+            }
+          }
           return sendJson(res, 200, { ok: true, tasks: [task.id] });
         }
         // "Skip step" on a failure the pipeline may not go on from is refused here, with the
@@ -1622,6 +1730,16 @@ function createApp(sessionDir, opts = {}) {
         return sendJson(res, 200, { ticket, expiresInMs: LOGIN_TICKET_MS });
       }
       if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+        // The run is closed - offered for resume no more - when the user says so (`close`, the
+        // page's "Close run" and `resume-run.cjs --close`), and when nothing of it is in progress:
+        // every task that was sent stands at its summary or has its pull request. Until 0.39 a run
+        // shut down mid-way was offered at every start for fourteen days with no way to say "no".
+        const body = JSON.parse(await readBody(req, res) || '{}');
+        const sent = state.tasks.filter(t => t.step1Submitted);
+        if (body.close === true || (sent.length > 0 && sent.every(t => !!t.summary || taskFinished(t)))) {
+          state.closedAt = new Date().toISOString();
+          persist();
+        }
         // Credentials must not outlive the pipeline: best-effort wipe on shutdown.
         for (const t of state.tasks) {
           try { fs.rmSync(path.join(taskDir(t.id), 'auth.json'), { force: true }); } catch {}
@@ -1812,7 +1930,7 @@ function main() {
   // The project is where every task's own orchestrator is started; the launchers pass the
   // directory they were run from, which is the one the run's first session works in.
   const app = createApp(path.resolve(sessionDir), { onShutdown: () => process.exit(0),
-    project: get('--project'), launchOrchestrator, orphaned: args.includes('--orphaned') });
+    project: get('--project'), launchOrchestrator, startPrFlow: prFlow.start, orphaned: args.includes('--orphaned') });
   // `--port 0` (the tests) still means "any free port"; everything else defaults to
   // the preferred one.
   const arg = get('--port');

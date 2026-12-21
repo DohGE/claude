@@ -20,29 +20,43 @@
 //
 // Usage: node fixpr-launch.cjs --run=<fixpr-run-*.json> --branch=<branch> [--push=yes|no] [--language=<name>] [--resume=yes|no] [--safe-only=yes|no]
 // Prints one JSON object: { branch, worktree, promptPath, visualBrief, landBrief, varsPath, installed,
-// linked, heldBy, localBranch, mainBroken, reused, skipped, resultPath, ci, warnings, errors }.
+// linked, heldBy, localBranch, mainBroken, reused, skipped, resultPath, ci, visualSetup, warnings, errors }.
 // `skipped` ({ reason: "no-comments-ci-green", sha }): nothing to fix and CI green on the head - no
 // brief, no agent; `resultPath` holds the result an agent would have left (a held part still gets
 // its worktree). `ci`: CI's state on the head of a target with nothing to fix that was not green.
+// `visualSetup`: the log of ensure-playwright.cjs, which the first launch of a run with a `visual`
+// target starts on its own (the orchestrator used to).
 //
-// SKILL.md Step 3 runs it in the background, one call per target, so a slow launch (an install of
-// several minutes, bounded by worktree.cjs) never holds back the launches of the parts above it; the
-// git part of worktree.cjs takes a repository lock, the dependency step runs side by side.
+// Every target of the run in one call (SKILL.md Step 3):
+//   node fixpr-launch.cjs --run=<run> --all=yes [--push=…] [--language=…] [--safe-only=…] [--wait=<seconds>]
+//   node fixpr-launch.cjs --run=<run> --collect=yes [--wait=<seconds>]
+// --all starts one launch per target, side by side and detached (the git part of worktree.cjs takes
+// a repository lock, the dependency step runs side by side), waits for them at most --wait seconds
+// (100) and prints, in `targets` order (FIXED IDENTIFIERS):
+//   LAUNCHED <the JSON above>              that target is ready, refused or skipped
+//   LAUNCH_PENDING <branch> <answer file>  still running (an install): --collect=yes waits again
+// One background call per target cost the orchestrator a call and a notification turn each - seven
+// of each for a stack of seven, every turn reading its whole conversation - for launches that link
+// node_modules and end in seconds. A slow one (an install ran past the 600 s tool timeout on
+// 2026-11-18) no longer holds the others: the call returns at its limit and the launch goes on.
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { updateRunFile } = require('./run-file.cjs');
 
 const skillDir = path.resolve(__dirname, '..');
 const references = path.join(skillDir, 'references');
 // The placeholders this script fills (render-agent-prompt.test.cjs reads them as fixPr's contract).
-const briefNames = ['ROOT', 'BRANCH', 'BASE', 'PR_NUMBER', 'PR_URL', 'COMMENTS', 'REPORT', 'CHECKS_DIR', 'COMMIT_MESSAGE', 'COMMIT_PREFIX', 'PROJECT', 'SKILL_DIR', 'PUSH', 'INSTALLED', 'LANGUAGE', 'LANDING', 'RULEBOOK', 'ABOVE', 'LOCAL', 'TASK', 'MEDIA', 'VISUAL', 'PRIORITY', 'RESTORE', 'WORKERS', 'VISUAL_BRIEF', 'LAND_BRIEF', 'SAFE_ONLY'];
+const briefNames = ['ROOT', 'BRANCH', 'BASE', 'PR_NUMBER', 'PR_URL', 'COMMENTS', 'REPORT', 'CHECKS_DIR', 'COMMIT_MESSAGE', 'COMMIT_PREFIX', 'PROJECT', 'SKILL_DIR', 'PUSH', 'INSTALLED', 'LANGUAGE', 'LANDING', 'RULEBOOK', 'ABOVE', 'LOCAL', 'TASK', 'MEDIA', 'VISUAL', 'PRIORITY', 'RESTORE', 'WORKERS', 'VISUAL_BRIEF', 'LAND_BRIEF', 'SAFE_ONLY', 'PRIOR_COMMITS'];
 // A part with this many items or more splits them among workers (split-work.cjs).
 const workersFrom = 12;
+// Under the Bash tool's default two minutes: the call returns even when nobody gave it a timeout.
+const defaultWaitSeconds = 100;
+const maxWaitSeconds = 170;
 
 function parseArgs(argv) {
-  const args = { run: '', branch: '', push: 'yes', language: 'English', resume: 'no', safeOnly: 'no' };
+  const args = { run: '', branch: '', push: 'yes', language: 'English', resume: 'no', safeOnly: 'no', all: 'no', collect: 'no', wait: defaultWaitSeconds };
   const unknown = [];
   for (const arg of argv) {
     const m = arg.match(/^--([a-z-]+)=(.*)$/);
@@ -53,13 +67,17 @@ function parseArgs(argv) {
     else if (m[1] === 'language') args.language = m[2];
     else if (m[1] === 'safe-only') args.safeOnly = m[2];
     else if (m[1] === 'resume') args.resume = m[2];
+    else if (m[1] === 'all') args.all = m[2];
+    else if (m[1] === 'collect') args.collect = m[2];
+    else if (m[1] === 'wait') args.wait = Math.max(0, Math.min(maxWaitSeconds, Number(m[2]) || 0));
     else unknown.push(arg);
   }
-  if (unknown.length) throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --run, --branch, --push, --language, --resume, --safe-only).`);
-  if (!args.run || !args.branch) throw new Error('--run and --branch are required.');
-  if (!['yes', 'no'].includes(args.push)) throw new Error('--push takes yes or no.');
-  if (!['yes', 'no'].includes(args.safeOnly)) throw new Error('--safe-only takes yes or no.');
-  if (!['yes', 'no'].includes(args.resume)) throw new Error('--resume takes yes or no.');
+  if (unknown.length) throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --run, --branch, --all, --collect, --wait, --push, --language, --resume, --safe-only).`);
+  for (const key of ['push', 'safeOnly', 'resume', 'all', 'collect']) {
+    if (!['yes', 'no'].includes(args[key])) throw new Error(`--${key === 'safeOnly' ? 'safe-only' : key} takes yes or no.`);
+  }
+  const every = args.all === 'yes' || args.collect === 'yes';
+  if (!args.run || (!args.branch && !every)) throw new Error('--run and --branch are required (or --all=yes / --collect=yes for every target).');
   return args;
 }
 
@@ -110,7 +128,120 @@ function recordLaunch(runFile, branch, out, options) {
 function launch(options, deps = {}) {
   const out = launchTarget(options, deps);
   recordLaunch(options.run, options.branch, out, options);
+  // The agents' look at the running app needs Playwright; on 2026-11-16 an agent installed it in
+  // the middle of its run. The first launch of the run that finds a `visual` target starts it.
+  if (deps.visualSetup && out.visual && out.promptPath) {
+    try {
+      const log = deps.visualSetup(options.run);
+      if (log) out.visualSetup = log;
+    } catch (err) {
+      out.warnings.push(`Could not start ensure-playwright.cjs: ${(err && err.message) || err}`);
+    }
+  }
   return out;
+}
+
+// ensure-playwright.cjs, detached and once per run: the run file says whether a launch started it.
+function startVisualSetup(runFile, { spawnImpl = spawn } = {}) {
+  const first = updateRunFile(runFile, (data) => {
+    if (data.visualSetup) return false;
+    data.visualSetup = { at: new Date().toISOString() };
+    return true;
+  });
+  if (!first) return null;
+  const log = path.join(path.dirname(runFile), 'ensure-playwright.log');
+  const fd = fs.openSync(log, 'a');
+  try {
+    const child = spawnImpl(process.execPath, [path.join(skillDir, '..', 'implementNewFeature', 'scripts', 'ensure-playwright.cjs')], { detached: true, stdio: ['ignore', fd, fd], windowsHide: true });
+    child.unref();
+  } finally {
+    fs.closeSync(fd);
+  }
+  return log;
+}
+
+function git(dir, args) {
+  const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true });
+  return { ok: res.status === 0, out: String(res.stdout || '').trim() };
+}
+
+// The commits the worktree holds that origin lacks, oldest first: a stopped agent's (`--resume`),
+// or one nobody pushed yet. The brief shows its section only when there is one; the agent used to
+// run `git log` for it at every start.
+function priorCommits(worktree, branch, run = git) {
+  const res = run(worktree, ['log', '--reverse', '--format=%h %s', `origin/${branch}..HEAD`]);
+  const lines = res.ok ? res.out.split(/\r?\n/).filter(Boolean) : [];
+  return lines.length ? lines.map((l) => `- ${l}`).join('\n') : 'none';
+}
+
+const launchFile = (target) => path.join(target.checksDir, 'launch.json');
+const lastLine = (file) => {
+  try {
+    return fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).pop() || '';
+  } catch {
+    return '';
+  }
+};
+const pidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+};
+
+// Where one target's launch stands: its answer, once its file holds one; an error in its place
+// when the process is gone without one.
+function launchState(target, { alive = pidAlive } = {}) {
+  const file = launchFile(target);
+  const parsed = () => {
+    try {
+      return JSON.parse(lastLine(file));
+    } catch {
+      return null;
+    }
+  };
+  let answer = parsed();
+  if (answer) return { done: true, answer };
+  const pid = Number(lastLine(`${file}.pid`)) || 0;
+  if (pid && alive(pid)) return { done: false };
+  answer = parsed();
+  if (answer) return { done: true, answer };
+  if (!pid) return { done: false };
+  return { done: true, answer: { branch: target.branch, warnings: [], errors: [`The launch of ${target.branch} ended without an answer - see ${path.join(target.checksDir, 'launch.log')}.`] } };
+}
+
+function startLaunches(options, targets, { spawnImpl = spawn } = {}) {
+  for (const target of targets) {
+    fs.mkdirSync(target.checksDir, { recursive: true });
+    const file = launchFile(target);
+    fs.rmSync(file, { force: true });
+    const out = fs.openSync(file, 'w');
+    const err = fs.openSync(path.join(target.checksDir, 'launch.log'), 'w');
+    try {
+      const child = spawnImpl(process.execPath, [__filename, `--run=${options.run}`, `--branch=${target.branch}`, `--push=${options.push}`, `--language=${options.language}`,
+        `--safe-only=${options.safeOnly}`, `--resume=${options.resume}`], { detached: true, stdio: ['ignore', out, err], windowsHide: true });
+      fs.writeFileSync(`${file}.pid`, `${child.pid || ''}\n`);
+      child.unref();
+    } finally {
+      fs.closeSync(out);
+      fs.closeSync(err);
+    }
+  }
+}
+
+async function launchAll(options, deps = {}) {
+  const targets = JSON.parse(fs.readFileSync(options.run, 'utf8')).targets || [];
+  if (options.all === 'yes') startLaunches(options, targets, deps);
+  const pause = deps.pause || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const deadline = Date.now() + (options.wait === undefined ? defaultWaitSeconds : options.wait) * 1000;
+  let states = targets.map((t) => launchState(t, deps));
+  while (states.some((s) => !s.done) && Date.now() < deadline) {
+    await pause(deps.pollMs || 500);
+    states = targets.map((t) => launchState(t, deps));
+  }
+  return targets.map((t, i) => (states[i].done ? `LAUNCHED ${JSON.stringify(states[i].answer)}` : `LAUNCH_PENDING ${t.branch} ${launchFile(t)}`));
 }
 
 // Nothing open against the pull request: no comment, no `--task`, no `--local` finding, no file
@@ -201,6 +332,7 @@ function launchTarget(options, deps = {}) {
     LAND_BRIEF: `${stem}-land.md`,
     // `--safe-only`: only the fixes that cannot change what the code does (fix-agent.md).
     SAFE_ONLY: options.safeOnly === 'yes' ? 'yes' : 'no',
+    PRIOR_COMMITS: priorCommits(added.worktree, target.branch, deps.git),
   };
   fs.mkdirSync(target.checksDir, { recursive: true });
   const varsPath = path.join(target.checksDir, 'brief-vars.json');
@@ -215,17 +347,22 @@ function launchTarget(options, deps = {}) {
   return out;
 }
 
-function main() {
+async function main() {
   let result;
   try {
-    result = launch(parseArgs(process.argv.slice(2)));
+    const args = parseArgs(process.argv.slice(2));
+    if (args.all === 'yes' || args.collect === 'yes') {
+      const lines = await launchAll(args);
+      process.stdout.write(`${lines.join('\n')}\n`, () => process.exit(0));
+      return;
+    }
+    result = launch(args, { visualSetup: startVisualSetup });
   } catch (err) {
     result = { warnings: [], errors: [String((err && err.message) || err)] };
   }
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-  process.exit(result.errors.length ? 1 : 0);
+  process.stdout.write(`${JSON.stringify(result)}\n`, () => process.exit(result.errors.length ? 1 : 0));
 }
 
-module.exports = { parseArgs, launch, briefNames, restoreCommands, runScript };
+module.exports = { parseArgs, launch, launchAll, launchState, startVisualSetup, priorCommits, briefNames, restoreCommands, runScript };
 
 if (require.main === module) main();

@@ -6,8 +6,8 @@ Takes a list of branches and leaves each pull request with nothing open against 
 reviewers left OPEN, **and** every red command in the project's own `lint` / `typecheck` / `test` /
 `build` gate — whoever made it red.
 All of it in a background sub-agent per branch inside its own `git worktree`.
-Each branch ends in one commit named after its pull request title, pushed, with the threads it fixed
-closed on GitHub.
+Each branch ends in one fix commit named after its pull request title - a later run folds its changes
+into the one an earlier run left - pushed, with the threads it fixed closed on GitHub.
 The user's own checkout is never touched, never checked out, never staged and never committed to.
 
 A branch whose pull request has no open comments left is **not** skipped: it runs for its gate alone.
@@ -23,6 +23,8 @@ That is the branch a reviewer most often wants finished off.
 | `/doh:fixPr feature/a --no-push` | commit stays local; threads are then NOT resolved |
 | `/doh:fixPr feature/a --keep-worktree` | leave the worktrees in place for inspection |
 | `/doh:fixPr feature/a --local=da3d32cd,b4309764` | fix those findings of the branch's doh codeReview reports (the 8-hex id on a finding of the report page, newest run first) instead of the pull request's comments; everything else - worktree, gate, commit, rebase, push - as without it, and no thread is resolved |
+| `/doh:fixPr feature/a --local=all` | the same for every finding of the branch's newest report; `--local=all:critical+high` only for those severities |
+| `/doh:fixPr feature/a --local=report:<path>` | the same for every finding of that one report (`raport.html` or `raport.md`); one branch only |
 | `/doh:fixPr part-1 --task="add … to the Load into label"` | one more change the user wants in that branch, beside its comments; the open pull requests based on it are moved onto the result afterwards (`restack.cjs --action=cascade`) |
 | `/doh:fixPr feature/a --project=<path>` | against the repository at `<path>` instead of the current directory |
 | `/doh:fixPr --resume` | go on with the project's newest run whose orchestrator stopped (a crash, a closed session): each target's next step from the run file, the result files and git |
@@ -113,12 +115,22 @@ agent's own fixes broke it is not among them — cleaning up after yourself is n
 agent's report and the terminal summary are in the user's language. A translated label would split
 the repository's history between runs and nothing downstream could notice.
 
-Because the suffix depends on the outcome, the agent builds the message and reports it back; the
-collector supplies the prefix and the ready-made `CR` form, and the orchestrator prints whatever the
-agent used rather than deriving it a second time.
+Because the suffix depends on the outcome, the message is built once the work is done, by
+`scripts/fix-commit.cjs`: from the collector's prefix and the two things the agent knows by then - how
+many items it fixed and which checks it took from red to green.
+The orchestrator prints whatever that commit carries rather than deriving it a second time.
 
-The message is the whole commit: one line, no body, no trailer, no co-author line. One commit per
-branch per run, never one per comment, never one per check, and never `--amend`.
+The message is the whole commit: one line, no body, no trailer, no co-author line.
+One fix commit per pull request: never one per comment, never one per check, and never one per run.
+When the branch already ends in the fix commit of an earlier run, `fix-commit.cjs` puts this run's
+changes into it (`COMMIT_FOLDED`; the name stays `CR` once either round fixed a comment), and the
+project's hook runs on it like on any commit.
+When origin already had that commit, the push that follows takes a lease on what the worktree last
+saw there (`fix-land.cjs --phase=push`); every other push is plain, and none is a bare force.
+An earlier fix commit with other commits on top of it is left alone (`FOLD_SKIPPED`): folding into it
+would rewrite them.
+Until 0.39 every run added a commit of its own under the same message - two `feat(DPXN-12090): CR`
+in a row on 2026-12-17/18.
 
 ## Worktrees
 
@@ -774,9 +786,10 @@ The orchestrator stops the app before it removes the worktree.
 
 ## Lessons and freshness
 
-Each agent proposes `lessons` - the general rule behind a fixed comment - and the orchestrator offers
-them to the user after the run (`codeReview/scripts/pr-lessons.cjs`), into the project's
-`.claude/doh/local/pr-lessons-*.md` rules that every codeReview loads. Before the run, the collector
+Each agent proposes `lessons` - the general rule behind a fixed comment. After the run they are
+written to one file the summary names, each marked when the project's rules already carry it, with
+the command that adds the new ones to the project's `.claude/doh/local/pr-lessons-*.md` rules that
+every codeReview loads (`codeReview/scripts/pr-lessons.cjs --action=offer`); nobody is asked. Before the run, the collector
 warns about every branch with commits newer than its last codeReview
 (`codeReview/scripts/review-freshness.cjs`): reviewers saw that code, no review did. A warning every
 branch gets alike ("no codeReview of this branch on record") is one line naming the branches, with
@@ -817,11 +830,13 @@ rule itself: editing its own settings is refused as self-modification.
 | `test-key/` | the meter's fixture (`fixture/`, built by `make-fixture.cjs`), its key (`key.json`) and the reference fix (`solution/`) |
 | `../../scripts/render-agent-prompt.cjs` | renders `fix-agent.md` to `promptPath` with every `{{PLACEHOLDER}}` filled and only the `{{#if …}}` blocks of this agent kept (its landing, push, inputs), so the orchestrator hands the agent a path instead of carrying the brief twice; an absolute path with `..` in it is written the way it resolves |
 | `scripts/stack-preflight.cjs` | before the agents: every part of a stack that imports a file only a later part adds (`leaks`), and what each part restores verbatim first (`restore`), from git alone; whether each bottom still merges into its base (`bottoms`, `baseConflicts`) |
-| `scripts/fixpr-launch.cjs` | one target ready for its agent: the worktree, the brief and its two step files (`fix-visual-agent.md`, `fix-land-agent.md`), every value read from the run file; what it was given and made kept there (`launch`); run in the background, one per target (`linked` says whether `node_modules` is the main checkout's); a target with nothing to fix and CI green on its head gets no agent (`skipped`) |
+| `scripts/fixpr-launch.cjs` | one target ready for its agent: the worktree, the brief and its two step files (`fix-visual-agent.md`, `fix-land-agent.md`), every value read from the run file; what it was given and made kept there (`launch`); run in the background, one per target (`linked` says whether `node_modules` is the main checkout's), or all of a run's targets in one call (`--all=yes`, then `--collect=yes` for a launch still installing); a target with nothing to fix and CI green on its head gets no agent (`skipped`) |
 | `scripts/fixpr-after.cjs` | after a target lands: threads closed, every comment checked, the app stopped, the worktree down, the outcome kept in the run file, the next held part moved onto it (`--land-next=yes`); identical resolve and reply failures as one `{ error, count, ids }` each; `--resolve-only=yes` runs the thread step alone again |
 | `scripts/fixpr-resume.cjs` | a stopped run's next step per target (`--resume`), from the run file, the result files and git; an unpushed commit a worktree or branch holds goes through `land`, a bare `push` only for one nothing holds |
 | `scripts/run-file.cjs` | every write of a target's field into the run file, read again and written under a lock folder, so background launches and landings never drop each other's |
-| `scripts/fixpr-summary.cjs` | the closing summary in Polish, from the run file, the result files, the stack check and what CI said (`ci-status.json`); `stackImpact` one line per name, parts as ranges (`part-3..7`), paths cut to their distinct tail, capped with "+N" naming the result file |
+| `scripts/fixpr-summary.cjs` | the closing summary in Polish, from the run file, the result files, the stack check and what CI said (`ci-status.json`); `stackImpact` one line per name, parts as ranges (`part-3..7`), paths cut to their distinct tail, capped with "+N" naming the result file; the text is also kept as `<run file>-summary.md` (`SUMMARY_FILE <path>`), and `--only=ci` prints the CI section again once `ci-status.cjs` has ended |
+| `scripts/fix-commit.cjs` | the run's one commit: its message from the fixed count and the repaired checks, a staged local file refused (`STAGED_STRAY`), the hook's refusal kept in a log (`COMMIT_REFUSED`), and the changes folded into the fix commit an earlier run left at the branch's tip (`COMMIT_FOLDED`, with `LEASE` when origin had it) |
+| `scripts/fix-land.cjs` | the agent's landing, one call per phase: `rebase` onto the base (`REBASED`, `REBASE_NOT_NEEDED`, `LAND_HELD`, `KEPT_BASE`, `REBASE_CONFLICT`), `undo` after a red gate, `push` - plain, or with a lease when the branch is no fast-forward of origin |
 | `scripts/ci-status.cjs` | after a push: the commit statuses and check runs of each pushed commit, waited on until none is pending (bounded by `--timeout-min`), a red Jenkins build's decisive console lines |
 | `scripts/split-work.cjs` | a fix agent's many items cut into groups of whole folders for `doh:pipeline-worker` agents (`references/fix-worker-agent.md`) |
 | `scripts/bash-guard.cjs` | PreToolUse hook: a shell read of a fix worktree, or a `cd` into one that outlives its command, is refused with the tool to use; so are a package-manager install there and an `rm` of `node_modules/`, which reach the main checkout's packages through the link |

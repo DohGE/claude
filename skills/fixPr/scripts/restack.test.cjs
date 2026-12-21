@@ -1018,3 +1018,22 @@ test('push --run pushes a commit whose worktree is gone from the project, and ke
   assert.deepStrictEqual([kept.pushed, kept.commit, kept.lease], [true, s.tips.b2, null]);
   assert.throws(() => restack.parseArgs(['--action=push', '--worktree=/w', '--branch=b', '--commit=not-a-sha']), /not a commit sha/);
 });
+
+// The orchestrator typed the render call of every stopped landing by hand: the template, the out
+// path next to the fix agent's brief, `--vars` and three `--set=` flags from two earlier answers.
+test('a landing of a fixPr run that needs its agent renders the brief itself, from the run file', (t) => {
+  const dir = fs.realpathSync(tempDir(t, 'fpc-land-brief-'));
+  const vars = path.join(dir, 'restack-vars.json');
+  fs.writeFileSync(vars, JSON.stringify(restack.briefVarsOf({ tree: path.join(dir, 'wt'), branch: 'part-2', parent: 'part-1', oldTip: 'a1', lease: 'b1', files: ['src/a.ts'], checksDir: dir, mode: 'conflict' })));
+  const file = path.join(dir, 'run.json');
+  fs.writeFileSync(file, JSON.stringify({ project: dir, targets: [{ branch: 'part-2', pr: { number: 12, url: 'https://gh/p/12' }, promptPath: path.join(dir, 'part-2-fix-pr-agent-prompt.md'), launch: { language: 'Polish' } }] }));
+  const out = restack.renderLandBrief(file, 'part-2', { status: 'conflict', briefVars: vars });
+  assert.strictEqual(out.agentPrompt, path.join(dir, 'part-2-fix-pr-agent-prompt-restack.md'));
+  const brief = fs.readFileSync(out.agentPrompt, 'utf8');
+  for (const piece of ['#12', 'https://gh/p/12', 'Polish', 'src/a.ts', 'part-1']) assert.ok(brief.includes(piece), piece);
+  assert.ok(!/\{\{[A-Z_]+\}\}/.test(brief), 'no placeholder left');
+  assert.deepStrictEqual(restack.renderLandBrief(file, 'part-2', { status: 'landed', briefVars: vars }), {}, 'a landing that went through needs no agent');
+  assert.deepStrictEqual(restack.renderLandBrief(file, 'part-2', { status: 'gate-red', briefVars: vars }), {}, 'a red gate without the adapt mode is an error, not an agent');
+  assert.ok(restack.renderLandBrief(file, 'part-2', { status: 'gate-red', mode: 'adapt', briefVars: vars }).agentPrompt);
+  assert.match(restack.renderLandBrief(file, 'part-2', { status: 'conflict', briefVars: path.join(dir, 'gone.json') }).agentPromptErrors[0], /ENOENT/);
+});

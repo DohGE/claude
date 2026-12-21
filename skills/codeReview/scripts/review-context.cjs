@@ -86,6 +86,12 @@ const bigRunWindows = 40;
 // happened to be set to - a review started from a session on the largest model at maximum effort
 // would have walked every file that way.
 const defaultWalker = { model: 'sonnet', effort: 'medium' };
+// The lowest effort a part is written at (buildContext says why).
+const minWalkerEffort = 'medium';
+const floorEffort = (effort) => (effort === 'low' ? minWalkerEffort : effort);
+// How long the first window walks alone (review-windows.js): its first request writes the prompt
+// cache - the walker's system prompt and tools - that every other lane then reads.
+const warmUpMs = 20000;
 // `--walker-model=inherit` / `--walker-effort=inherit`: the session's own, as before 0.33.
 const inheritSetting = 'inherit';
 // The most files a target walked in the main conversation may have to make its cross-file pass there.
@@ -99,7 +105,41 @@ const mechanicalWalker = { model: 'sonnet', effort: 'medium' };
 // The fewest consecutive files of a kind with a `walker` setting that get windows of their own.
 const lightRunMin = 3;
 
+// The skill's own argument line as the user typed it (SKILL.md Step 1): the flags are taken from
+// wherever they sit, `--only-md` becomes `--output=md`, and what is left names the mode - nothing
+// is `auto`, `staged`, `folder <path>`, anything else a list of branches. The conversation used to
+// do this mapping by a nine-point list, and a flag it left in became a branch name.
+function expandRawArgs(raw) {
+  const tokens = [];
+  const re = /(--[a-z][a-z-]*=)?(?:"([^"]*)"|'([^']*)')|(\S+)/g;
+  for (let m = re.exec(String(raw || '')); m; m = re.exec(String(raw || ''))) tokens.push(m[4] !== undefined ? m[4] : `${m[1] || ''}${m[2] !== undefined ? m[2] : m[3]}`);
+  const out = { argv: [], learnFromPrs: 0, learnOnly: false };
+  const words = [];
+  for (const token of tokens) {
+    const learn = token.match(/^--learn-from-prs=(\d+)$/);
+    if (learn) out.learnFromPrs = Number(learn[1]);
+    else if (/^--learn-from-prs\b/.test(token)) throw new Error('--learn-from-prs takes a number of pull requests (--learn-from-prs=<n>)');
+    else if (token === '--only-md') out.argv.push('--output=md');
+    else if (/^--(mode|branches|path|output|args)\b/.test(token)) throw new Error(`${token.split('=')[0]} is the context script's own flag: name the target in words (staged | folder <path> | <branch>[,<branch>...])`);
+    else if (token.startsWith('--')) out.argv.push(token);
+    else words.push(token);
+  }
+  out.learnOnly = out.learnFromPrs > 0 && tokens.length === 1;
+  if (words.length === 0) out.argv.push('--mode=auto');
+  else if (words.length === 1 && words[0] === 'staged') out.argv.push('--mode=staged');
+  else if (words[0] === 'folder' && words.length === 2) out.argv.push('--mode=folder', `--path=${words[1]}`);
+  else if (words[0] === 'folder') throw new Error('folder takes one path (folder <path>; a path with spaces in quotes)');
+  else out.argv.push('--mode=branches', `--branches=${words.join(' ')}`);
+  return out;
+}
+
 function parseArgs(argv) {
+  const rawArgs = argv.map((arg) => arg.match(/^--([a-z]+)=([\s\S]*)$/)).find((m) => m && m[1] === 'args');
+  if (rawArgs) {
+    const raw = expandRawArgs(rawArgs[2]);
+    const parsed = parseArgs([...argv.filter((arg) => !arg.startsWith('--args=')), ...raw.argv]);
+    return { ...parsed, ...(raw.learnFromPrs ? { learnFromPrs: raw.learnFromPrs } : {}), ...(raw.learnOnly ? { learnOnly: true } : {}) };
+  }
   const args = { mode: 'auto', branches: '', path: '', project: process.cwd(), output: 'html', sinceLast: false, withChecklist: false, withRuleText: false, light: false, batch: true, windows: true, dedupItems: true, walkerModel: '', walkerEffort: '', parallel: 0, decisions: '', inlineUnder: 0 };
   const unknown = [];
   for (const arg of argv) {
@@ -145,6 +185,14 @@ function parseArgs(argv) {
     // A change of fewer changed lines than this makes its cross-file pass in the conversation that
     // walked it, past the four files of a plain run, while the walk leaves room for it.
     else if (m[1] === 'inline-under') args.inlineUnder = /^\d+$/.test(m[2].trim()) ? Number(m[2].trim()) : NaN;
+    // Every target with files gets windows, a lone small one too: the conversation that started
+    // the run only dispatches (references/nested-run.md). A pipeline agent that runs a review
+    // between its own steps otherwise walked a small target itself, with the skill, the walk's
+    // rules and the rulebook read into a context it keeps for the fixes that follow.
+    else if (m[1] === 'windows') {
+      if (m[2].trim() !== 'all') throw new Error('--windows takes all (--windows=all: every target is walked by window walkers)');
+      args.windowAll = true;
+    }
     else unknown.push(arg);
   }
   if (unknown.length > 0) {
@@ -1232,6 +1280,10 @@ function buildContext(options) {
   const wantsHtml = options.output !== 'md';
   // '' is inherit: no `model` on the dispatch, no directive in the prompt.
   const settingOf = (given, fallback) => (given === inheritSetting ? '' : given || fallback);
+  // No walker and no cross-file agent runs at low: of a month's parts written at low 9 of 41 were
+  // refused by the part check, at medium 0 of 13 (2026-12) - and a refused part is written twice.
+  const lowAsked = options.walkerEffort === 'low';
+  if (lowAsked) options = { ...options, walkerEffort: minWalkerEffort };
   const result = {
     outputFormat: wantsHtml ? 'html' : 'md',
     // What a window's walker is spawned with, unless its kind names its own (planWindows).
@@ -1252,6 +1304,7 @@ function buildContext(options) {
     targets: [],
     errors: [],
   };
+  if (lowAsked) result.warnings.push(`--walker-effort=low is raised to ${minWalkerEffort}: a part written at low was refused by the part check far more often (9 of 41 against 0 of 13), and a refused part is written twice.`);
 
   if (options.decisions) {
     const file = path.resolve(options.decisions);
@@ -1276,10 +1329,11 @@ function buildContext(options) {
   // `.claude/doh/local/*.md`: the project's Markdown rules, walked by every kind where their
   // `applies-to` / `applies-when` front matter lets them (rulebook.cjs loadLocalInstructions).
   const localInstructionsDir = path.join(project, '.claude', 'doh', 'local');
+  const sharedRuleWarnings = [];
   const loaded = rulebook.loadRulebook(
     [path.join(skillDir, 'instructions'), hasProjectInstructions ? projectInstructionsDir : null],
     // The static maps by path: a project with a map and no instructions folder still has its map.
-    { localDir: isDirectory(localInstructionsDir) ? localInstructionsDir : null, staticMaps: options.staticMaps || rulebook.defaultStaticMaps([path.join(skillDir, 'instructions'), projectInstructionsDir]) },
+    { localDir: isDirectory(localInstructionsDir) ? localInstructionsDir : null, sharedDirs: rulebook.projectRuleDirs(project, sharedRuleWarnings), staticMaps: options.staticMaps || rulebook.defaultStaticMaps([path.join(skillDir, 'instructions'), projectInstructionsDir]) },
   );
   // --light walks the plans without their items of severity low. What it leaves out is
   // known on every run: a resume across the two settings is safe only while it is none.
@@ -1287,11 +1341,15 @@ function buildContext(options) {
   const rules = options.light ? light.rules : loaded;
   // `options.timing(phase, ms)` hears how long each phase took (DOH_TIMING=1 in main): the build
   // took 213 s on four branches, and only the duplication scan had ever been measured.
+  // Every build keeps them in its context too (`timings`, milliseconds per phase): a month of runs
+  // showed 44-58 s a build with nothing to say where it went (2026-12), so what a cache of this
+  // script should hold is still a guess - the next review of the runs reads it off their contexts.
   let lastMark = Date.now();
+  const timings = {};
   const mark = (phase) => {
-    if (typeof options.timing !== 'function') return;
     const at = Date.now();
-    options.timing(phase, at - lastMark);
+    timings[phase] = (timings[phase] || 0) + at - lastMark;
+    if (typeof options.timing === 'function') options.timing(phase, at - lastMark);
     lastMark = at;
   };
   mark('rulebook');
@@ -1332,7 +1390,7 @@ function buildContext(options) {
   const claudeMdPath = path.join(project, 'CLAUDE.md');
   result.projectInstructionsDir = hasProjectInstructions ? projectInstructionsDir : null;
   result.claudeMd = fs.existsSync(claudeMdPath) ? claudeMdPath : null;
-  result.warnings = [...result.warnings, ...rules.warnings];
+  result.warnings = [...result.warnings, ...sharedRuleWarnings, ...rules.warnings];
   if (rules.kinds.length === 0) {
     result.warnings.push('instructions/ holds no file kind - review uses only the project CLAUDE.md and the universal points (cross-file consistency, regressions, readability).');
   }
@@ -1444,17 +1502,26 @@ function buildContext(options) {
       if (!previous || !previous.files) {
         result.warnings.push(`[${target.branch}] --since-last: no previous review recorded for this target - reviewing every file.`);
       } else {
+        // The snapshot is written when the context is built, so the one of a review that never
+        // finished (its work folder is still there: the assembly removes it) names files nobody
+        // looked at. Of those only the ones an EARLIER, finished review covers are skipped - the
+        // ones that unfinished run had itself skipped. Until 0.39 this was a warning, and the
+        // reviewer was asked to notice it and run again in full.
+        const open = typeof previous.workDir === 'string' && fs.existsSync(previous.workDir);
+        const covered = open ? new Set((previous.sinceLast && previous.sinceLast.unchanged) || []) : null;
+        const coveredBy = open ? (previous.sinceLast && previous.sinceLast.previousReportPath) || null : previous.reportPath || null;
+        if (open) result.warnings.push(`[${target.branch}] --since-last: the previous review (${previous.at || 'unknown time'}) never finished, so the files it was going to review are reviewed now; only the ${covered.size} file(s) an earlier, finished review covers can be skipped.`);
         const unchanged = target.files
-          .filter((f) => previous.files[f.path] && previous.files[f.path] === currentBlobs.get(f.path))
+          .filter((f) => previous.files[f.path] && previous.files[f.path] === currentBlobs.get(f.path) && (!covered || covered.has(f.path)))
           .map((f) => f.path);
         if (unchanged.length > 0) {
           const shown = unchanged.slice(0, 10).join(', ');
-          result.warnings.push(`[${target.branch}] --since-last: ${unchanged.length} file(s) unchanged since the previous review and skipped: ${shown}${unchanged.length > 10 ? `, (+${unchanged.length - 10} more)` : ''}. The snapshot is written when the context is built, so a previous review that did not finish still marked these as reviewed - re-run without --since-last if that run was interrupted.`);
+          result.warnings.push(`[${target.branch}] --since-last: ${unchanged.length} file(s) unchanged since the previous review and skipped: ${shown}${unchanged.length > 10 ? `, (+${unchanged.length - 10} more)` : ''}.${typeof previous.workDir === 'string' ? '' : ' The snapshot is written when the context is built, so a previous review that did not finish still marked these as reviewed - re-run without --since-last if that run was interrupted.'}`);
           if (previous.light && !options.light) {
             result.warnings.push(`[${target.branch}] --since-last: the previous review ran with --light, so the skipped file(s) were never checked against the items of severity low and its report shows no Low finding - re-run this target without --since-last for a full review.`);
           }
           target.unchangedSinceLastReview = unchanged;
-          target.previousReportPath = previous.reportPath || null;
+          target.previousReportPath = coveredBy;
           // Skipping a file is only honest while the report that DID review it is still
           // there to be read: the run says "see the previous report" and the reader has to
           // be able to. Pruning removes the oldest ones, so after enough reviews of one
@@ -2070,7 +2137,7 @@ function buildContext(options) {
     // conversation from 68k to 226k tokens with the 70 kB walk read into it (2026-11-05). Each
     // run of one walker setting is a window, so no file goes to a model its kind does not ask for.
     const windowEveryTarget = options.windows !== false && !drafts && planned.length === 0 && batches.length > 0
-      && result.targets.filter((t) => t.files && t.files.length > 0).length > 1;
+      && (options.windowAll === true || result.targets.filter((t) => t.files && t.files.length > 0).length > 1);
     const windows = windowEveryTarget
       ? batches.reduce((runs, batch) => {
         const last = runs[runs.length - 1];
@@ -2165,7 +2232,7 @@ function buildContext(options) {
       // planWindows), else the run's - --walker-model / --walker-effort, or the walkers' default.
       const own = walkerOf(window[0][0]);
       const model = (own && own.model) || result.walker.model;
-      const effort = (own && own.effort) || result.walker.effort;
+      const effort = floorEffort((own && own.effort) || result.walker.effort);
       // The part of the window's last file: once it is on disk the window is done, which is what
       // the dispatcher waits for without ending its turn (SKILL.md Step 3, Windows).
       return {
@@ -2377,6 +2444,9 @@ function buildContext(options) {
         fs.writeFileSync(snapshotPathOf(target), JSON.stringify({
           at: now.toISOString(),
           reportPath: target.reportPath,
+          // Gone once the review is assembled: how the next --since-last run tells a finished
+          // review from one that died.
+          workDir: target.workDir,
           // The commit this review read: what is newer on the branch was reviewed by nobody
           // (review-freshness.cjs; fixPr warns before a run, codeReview --since-last catches up).
           ...(target.revision ? { revision: target.revision } : {}),
@@ -2421,6 +2491,7 @@ function buildContext(options) {
     result.workflow = runWorkflow(result, options);
   }
   mark('write');
+  result.timings = timings;
   return result;
 }
 
@@ -2493,7 +2564,13 @@ function laterPartsOf(targets, project) {
 // The settings a window's walker (and the cross-file agent) reads from its brief: the target's own,
 // the author's decisions (`--decisions`) and the commit of the stack's last later part, which a
 // walker asks before it calls something unused that a later part may still use.
-function briefSettingsOf(target, { decisionsPath = null } = {}) {
+// Only what is set: the brief says "a key missing here is false", and every walker read the four
+// `false` lines of a plain run.
+function briefSettingsOf(target, options = {}) {
+  return Object.fromEntries(Object.entries(allBriefSettingsOf(target, options)).filter(([, value]) => value !== false && value !== null && value !== undefined));
+}
+
+function allBriefSettingsOf(target, { decisionsPath = null } = {}) {
   return {
     reportPath: target.reportPath,
     htmlReportPath: target.htmlReportPath,
@@ -2646,6 +2723,7 @@ function runWorkflow(result, options) {
   const assembleAll = result.commands && result.commands.assembleAll;
   const args = {
     lanes,
+    ...(lanes > 1 ? { warmMs: warmUpMs } : {}),
     // Handed back with the run's result: by then what Step 1 printed is an hour old, and a
     // conversation whose context was compressed since has no command to run (2026-11-12).
     ...(assembleAll ? { next: assembleAll } : {}),
@@ -2684,9 +2762,16 @@ function insideDir(dir, read) {
 
 function main() {
   let context;
+  let asked = {};
   try {
+    asked = parseArgs(process.argv.slice(2));
+    // `--learn-from-prs=<n>` alone: no review, only the lessons (SKILL.md Step 1).
+    if (asked.learnOnly) {
+      process.stdout.write(`${JSON.stringify({ learnFromPrs: asked.learnFromPrs, learnOnly: true, targets: [], errors: [], warnings: [] })}\n`);
+      process.exit(0);
+    }
     context = buildContext({
-      ...parseArgs(process.argv.slice(2)),
+      ...asked,
       scanTargets: duplication.scanTargets,
       // DOH_TIMING=1: each phase's time on stderr, which the reviewer never reads as the context.
       timing: process.env.DOH_TIMING ? (phase, ms) => process.stderr.write(`[doh-timing] ${phase} ${ms} ms\n`) : null,
@@ -2694,7 +2779,7 @@ function main() {
   } catch (err) {
     context = { targets: [], errors: [String((err && err.message) || err)] };
   }
-  process.stdout.write(JSON.stringify(writeContext(context)) + '\n');
+  process.stdout.write(JSON.stringify({ ...writeContext(context), ...(asked.learnFromPrs ? { learnFromPrs: asked.learnFromPrs } : {}) }) + '\n');
   process.exit(context.targets.length > 0 ? 0 : 1);
 }
 
@@ -2809,6 +2894,6 @@ function writeContext(context) {
   };
 }
 
-module.exports = { foldWarnings, bigRunWindows, contextPointerName, reportHeader, reportedText, reportStem, runOf, cacheDirOf, pruneRuns, oldSideRanges, stackOf, laterPartsOf, briefSettingsOf, runWorkflow, ensureDohGitignore, extractImports, formatImportLedger, readBlobs, listRevision, loadFactUniverse, revisionScope, unquoteGitPath, patchPathOf, splitPatchByPath, layoutJson, findInterruptedRun, writeContext, countOf, parseArgs, globToRegExp, sanitizeBranchName, formatTimestamp, git, tryGit, resolveRef, detectPrBase, detectForkBase, aheadCounts, detectCandidateBase, detectBaseBranch, parseRawDiff, parseDiffRangesByPath, parseHunkRanges, isSkippedPath, listFolderFiles, pruneReports, buildContext, staticStage, staticMapOf, reportedText };
+module.exports = { expandRawArgs, warmUpMs, foldWarnings, bigRunWindows, contextPointerName, reportHeader, reportedText, reportStem, runOf, cacheDirOf, pruneRuns, oldSideRanges, stackOf, laterPartsOf, briefSettingsOf, runWorkflow, ensureDohGitignore, extractImports, formatImportLedger, readBlobs, listRevision, loadFactUniverse, revisionScope, unquoteGitPath, patchPathOf, splitPatchByPath, layoutJson, findInterruptedRun, writeContext, countOf, parseArgs, globToRegExp, sanitizeBranchName, formatTimestamp, git, tryGit, resolveRef, detectPrBase, detectForkBase, aheadCounts, detectCandidateBase, detectBaseBranch, parseRawDiff, parseDiffRangesByPath, parseHunkRanges, isSkippedPath, listFolderFiles, pruneReports, buildContext, staticStage, staticMapOf, reportedText };
 
 if (require.main === module) main();

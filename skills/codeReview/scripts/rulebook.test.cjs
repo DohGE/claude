@@ -385,6 +385,30 @@ test('local rules join every kind, scoped per file by appliesTo and appliesWhen'
   assert.deepStrictEqual(plan('src/app/x.component.ts', null).skipped, ['ui-wording'], 'a file with nothing to read');
 });
 
+// A project that keeps its conventions in one folder for every tool copied them into
+// `.claude/doh/local/`, and the copies went stale.
+test('the project names its own folders of rule files; a file that is no rule file is passed over quietly', (t) => {
+  const skill = writeLayer(tempDir(t, 'rb-skill-'), [kind('component', '<name>.component.ts', [instruction('general', ['a', 'b'])])]);
+  const project = fs.realpathSync(tempDir(t, 'rb-proj-'));
+  const shared = path.join(project, '.claude', 'instructions', 'workspace');
+  const local = path.join(project, '.claude', 'doh', 'local');
+  fs.mkdirSync(shared, { recursive: true });
+  fs.mkdirSync(local, { recursive: true });
+  fs.writeFileSync(path.join(shared, 'ui-wording.md'), localRule('name: UI wording\napplies-to:\n  - "**/*.component.ts"'));
+  fs.writeFileSync(path.join(shared, 'architecture.md'), '# Notes for people\n\nNo front matter here.\n');
+  fs.writeFileSync(path.join(shared, 'naming.md'), localRule('name: Naming\nid: naming\napplies-to:\n  - "**/*.ts"'));
+  fs.writeFileSync(path.join(local, 'naming.md'), localRule('name: Naming for doh\nid: naming\napplies-to:\n  - "**/*.ts"'));
+  fs.writeFileSync(path.join(project, '.claude', 'doh', 'codeReview.json'), JSON.stringify({ localRules: ['.claude/instructions/workspace', '../outside', 'missing'] }));
+  const warnings = [];
+  const dirs = rulebook.projectRuleDirs(project, warnings);
+  assert.deepStrictEqual(dirs, [{ dir: shared, label: '.claude/instructions/workspace' }]);
+  assert.deepStrictEqual(warnings.map((w) => w.replace(/^.*localRules /, '')), ['"../outside" is not a folder inside the project - skipped.', '"missing" does not exist - skipped.']);
+  const rules = rulebook.loadRulebook([skill], { localDir: local, sharedDirs: dirs });
+  assert.deepStrictEqual(rules.warnings, ['.claude/instructions/workspace/naming.md: "naming" is also local/naming.md - that one is kept.']);
+  assert.deepStrictEqual(rulebook.matchKind(rules, 'src/app/x.component.ts').kind.plan.map((step) => step.id), ['general', 'naming', 'ui-wording']);
+  assert.deepStrictEqual(rulebook.projectRuleDirs(fs.realpathSync(tempDir(t, 'rb-none-'))), [], 'no config: nothing');
+});
+
 test('an alias reads a kind that still names the old id as the rule itself', (t) => {
   const skill = writeLayer(tempDir(t, 'rb-skill-'), [kind('component', '<name>.component.ts', [instruction('general', ['a'])])]);
   // A copy generated before the rename: the old id, with the rule's items.

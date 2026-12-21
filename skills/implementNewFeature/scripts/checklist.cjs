@@ -17,25 +17,33 @@
 //   its gate at 73% on 35 such lines. `supersede` marks one `- [~] … | superseded: <source>`; once
 //   the user confirmed the list (`confirm`) those lines leave the denominator. Until then they
 //   count as open, so nothing is waved through on an agent's word.
+// - A line nothing on this machine can prove - its backend never answers, the extension is off -
+//   could only stay open as well, and the step then ended as an error of the CODE after three
+//   cycles, with a failure protocol and a retry that met the same backend. `block` marks one
+//   `- [!] … | blocked: <what of the environment stops it>`; once the user said to go on without
+//   them (`accept`) those lines leave the denominator and are reported as not verified, never as
+//   passed. Until then they count as open. A later run that proves one ticks it.
 //
 // Usage: node checklist.cjs status    --file=<checklist.md>
 //        node checklist.cjs tick      --file=<checklist.md> --report=<e2e-report.json> [--report=…] [--authors-dir=<dir>]
 //        node checklist.cjs mark      --file=<checklist.md> --id=R<n> --evidence=<text>   (a visual or manual line; --untick takes the tick back)
 //        node checklist.cjs supersede --file=<checklist.md> --id=R<n>[,R<m>…] --source=<the later decision>
 //        node checklist.cjs confirm   --file=<checklist.md> (--ids=R<n>,… | --all)
-//        node checklist.cjs reopen    --file=<checklist.md> --ids=R<n>,…                   (the user did not agree: a requirement again)
-// Prints one JSON line: { total, ticked, compliance, open, superseded: { confirmed, unconfirmed }, untagged, … }.
+//        node checklist.cjs reopen    --file=<checklist.md> --ids=R<n>,…                   (the user did not agree, or the environment is back: a requirement again)
+//        node checklist.cjs block     --file=<checklist.md> --id=R<n>[,R<m>…] --why=<what of the environment stops it>
+//        node checklist.cjs accept    --file=<checklist.md> (--ids=R<n>,… | --all)       (the user goes on without the blocked lines)
+// Prints one JSON line: { total, ticked, compliance, open, superseded: { confirmed, unconfirmed }, blocked: { accepted, unaccepted }, untagged, … }.
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-const COMMANDS = ['status', 'tick', 'mark', 'supersede', 'confirm', 'reopen'];
-const LINE = /^(\s*-\s*\[)([ xX~])(\]\s*)(R\d+)\b(.*)$/;
+const COMMANDS = ['status', 'tick', 'mark', 'supersede', 'confirm', 'reopen', 'block', 'accept'];
+const LINE = /^(\s*-\s*\[)([ xX~!])(\]\s*)(R\d+)\b(.*)$/;
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!COMMANDS.includes(command)) throw new Error(`usage: node checklist.cjs ${COMMANDS.join('|')} --file=<checklist.md> …`);
-  const args = { command, file: '', reports: [], authorsDir: '', ids: [], all: false, evidence: '', source: '', untick: false };
+  const args = { command, file: '', reports: [], authorsDir: '', ids: [], all: false, evidence: '', source: '', why: '', untick: false };
   for (const arg of rest) {
     if (arg === '--all') { args.all = true; continue; }
     if (arg === '--untick') { args.untick = true; continue; }
@@ -47,6 +55,7 @@ function parseArgs(argv) {
     else if (m[1] === 'id' || m[1] === 'ids') args.ids.push(...m[2].split(',').map((s) => s.trim()).filter(Boolean));
     else if (m[1] === 'evidence') args.evidence = m[2].trim();
     else if (m[1] === 'source') args.source = m[2].trim();
+    else if (m[1] === 'why') args.why = m[2].trim();
     else throw new Error(`Unknown argument ${arg}`);
   }
   if (!args.file) throw new Error('--file=<checklist.md> is required');
@@ -57,6 +66,8 @@ function parseArgs(argv) {
   if (command === 'supersede' && (!args.ids.length || !args.source)) throw new Error('supersede needs --id=R<n> and --source=<the later decision that overruled it>');
   if (command === 'confirm' && !args.all && !args.ids.length) throw new Error('confirm needs --ids=R<n>,… or --all');
   if (command === 'reopen' && !args.ids.length) throw new Error('reopen needs --ids=R<n>,…');
+  if (command === 'block' && (!args.ids.length || !args.why)) throw new Error('block needs --id=R<n> and --why=<what of the environment stops it>');
+  if (command === 'accept' && !args.all && !args.ids.length) throw new Error('accept needs --ids=R<n>,… or --all');
   return args;
 }
 
@@ -75,6 +86,7 @@ function parseLine(text) {
     verify: ['e2e', 'visual', 'manual'].includes(verify) ? verify : '',
     evidence: find('evidence:'), superseded: find('superseded:'),
     confirmed: segments.some((s) => s.toLowerCase() === 'confirmed'),
+    blocked: find('blocked:'), accepted: segments.some((s) => s.toLowerCase() === 'accepted'),
   };
 }
 
@@ -110,10 +122,13 @@ function statusOf(lines) {
   const confirmed = items.filter((l) => l.mark === '~' && l.confirmed);
   const unconfirmed = items.filter((l) => l.mark === '~' && !l.confirmed);
   const ticked = items.filter((l) => l.mark === 'x');
-  const counted = items.length - confirmed.length;
+  const accepted = items.filter((l) => l.mark === '!' && l.accepted);
+  const unaccepted = items.filter((l) => l.mark === '!' && !l.accepted);
+  const left = (l) => (l.mark === '~' && l.confirmed) || (l.mark === '!' && l.accepted);
+  const counted = items.length - confirmed.length - accepted.length;
   const byVerify = {};
   for (const kind of ['e2e', 'visual', 'manual']) {
-    const of = items.filter((l) => l.verify === kind && !(l.mark === '~' && l.confirmed));
+    const of = items.filter((l) => l.verify === kind && !left(l));
     byVerify[kind] = { total: of.length, ticked: of.filter((l) => l.mark === 'x').length };
   }
   return {
@@ -123,6 +138,8 @@ function statusOf(lines) {
     compliance: counted ? Math.floor((100 * ticked.length) / counted) : 0,
     open: items.filter((l) => l.mark === ' ').map((l) => l.id),
     superseded: { confirmed: confirmed.map((l) => l.id), unconfirmed: unconfirmed.map((l) => l.id) },
+    // Lines the environment stops: out of the gate's number only once the user accepted that.
+    blocked: { accepted: accepted.map((l) => l.id), unaccepted: unaccepted.map((l) => l.id) },
     untagged: items.filter((l) => !l.verify).map((l) => l.id),
     byVerify,
   };
@@ -185,13 +202,15 @@ function tick(lines, tests, mocked = {}) {
     }
     const red = hits.find((t) => t.outcome === 'failed');
     let out;
+    // A blocked line that still fails says nothing new: its block names why.
+    if (red && line.mark === '!') return text;
     if (red) {
       failed.push({ id: line.id, test: `${red.file} › ${red.title}` });
       out = render(line, ' ', withoutSegments(line, 'evidence:'));
     } else {
       const note = mocked[line.id] ? ` (mock: ${mocked[line.id]})` : ((line.evidence || '').match(/\s\(mock: [^)]*\)/) || [''])[0];
       const evidence = `evidence: ${hits[0].file} › ${hits[0].title}${hits.length > 1 ? ` (+${hits.length - 1} more)` : ''}${note}`;
-      out = render(line, 'x', [...withoutSegments(line, 'evidence:'), evidence]);
+      out = render(line, 'x', [...withoutSegments(line, 'evidence:', 'blocked:', 'accepted'), evidence]);
     }
     if (out !== text) changed++;
     return out;
@@ -222,7 +241,7 @@ function run(args) {
   } else if (args.command === 'mark') {
     const done = edit(lines, args.ids, (line) => (args.untick
       ? render(line, ' ', withoutSegments(line, 'evidence:'))
-      : render(line, 'x', [...withoutSegments(line, 'evidence:', 'superseded:', 'confirmed'), `evidence: ${args.evidence}`])));
+      : render(line, 'x', [...withoutSegments(line, 'evidence:', 'superseded:', 'confirmed', 'blocked:', 'accepted'), `evidence: ${args.evidence}`])));
     ({ lines } = done);
     extra = { missing: done.missing };
   } else if (args.command === 'supersede') {
@@ -236,7 +255,17 @@ function run(args) {
     ({ lines } = done);
     extra = { missing: done.missing };
   } else if (args.command === 'reopen') {
-    const done = edit(lines, args.ids, (line, text) => (line.mark === '~' ? render(line, ' ', withoutSegments(line, 'superseded:', 'confirmed')) : text));
+    const done = edit(lines, args.ids, (line, text) => (line.mark === '~' || line.mark === '!' ? render(line, ' ', withoutSegments(line, 'superseded:', 'confirmed', 'blocked:', 'accepted')) : text));
+    ({ lines } = done);
+    extra = { missing: done.missing };
+  } else if (args.command === 'block') {
+    const done = edit(lines, args.ids, (line) => render(line, '!',
+      [...withoutSegments(line, 'evidence:', 'superseded:', 'confirmed', 'blocked:', 'accepted'), `blocked: ${args.why}`]));
+    ({ lines } = done);
+    extra = { missing: done.missing };
+  } else if (args.command === 'accept') {
+    const ids = args.all ? lines.map(parseLine).filter((l) => l && l.mark === '!').map((l) => l.id) : args.ids;
+    const done = edit(lines, ids, (line, text) => (line.mark === '!' && !line.accepted ? render(line, '!', [...line.segments, 'accepted']) : text));
     ({ lines } = done);
     extra = { missing: done.missing };
   }

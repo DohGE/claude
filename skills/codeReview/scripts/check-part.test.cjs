@@ -206,6 +206,25 @@ test('a line for an item outside the plan of the file is dropped, a NARUSZENIE o
   assert.deepStrictEqual(cp.dropUnplanned(f.context, f.target, part, kept), { text: kept, fixes: [] });
 });
 
+// "BRAMKA obok innych werdyktów" and "brak pozycji planu" under a failed gate were the walkers'
+// most frequent refusals left in 0.39: the gate line is right, the block around it is not.
+test('a failed gate closes every plan item of its instruction: the lines beside it go, the missing ones are covered', (t) => {
+  const f = fixture(t);
+  const block = (...lines) => ['<!-- checklist: src/b.ts', ...lines, '-->'].join('\n');
+  const part = path.join(f.branchDir, f.part(2));
+  // File 2 is a service: its plan is general#1-3.
+  const beside = cp.closeGates(f.context, f.target, part, block('[x] general#1 — BRAMKA (plik bez klas)', '[x] general#2-3 — OK (brak wystąpień)'));
+  assert.deepStrictEqual(beside.text, block('[x] general#1-3 — BRAMKA (plik bez klas)'));
+  assert.strictEqual(beside.fixes.length, 1);
+  const missing = cp.closeGates(f.context, f.target, part, block('[x] general#1-2 — BRAMKA (plik bez klas)'));
+  assert.deepStrictEqual(missing.text, block('[x] general#1-3 — BRAMKA (plik bez klas)'));
+  // A violation beside the gate is a question about the gate itself: the check still asks it.
+  const broken = block('[x] general#1 — BRAMKA (plik bez klas)', '[x] general#2 — NARUSZENIE (4)');
+  assert.deepStrictEqual(cp.closeGates(f.context, f.target, part, broken), { text: broken, fixes: [] });
+  const whole = block('[x] general#1-3 — BRAMKA (plik bez klas)');
+  assert.deepStrictEqual(cp.closeGates(f.context, f.target, part, whole), { text: whole, fixes: [] });
+});
+
 test('ticks and findings are one record', (t) => {
   const f = fixture(t);
   // A NARUSZENIE line with no finding carrying its address.
@@ -1217,6 +1236,10 @@ test('assemble-all: every target assembled in turn, then the run\'s summary betw
     '- [feature] Ostrzeżenie kroku 1.',
     cp.summaryEnd,
   ]);
+  // The same text is kept in a file the last line names: an output filter may cut the block.
+  const kept = (r.stdout.match(new RegExp(`^${cp.summaryFileLine} (.*)$`, 'm')) || [])[1];
+  assert.strictEqual(fs.readFileSync(kept, 'utf8').trim(), summary.join('\n'));
+  assert.ok(r.stdout.indexOf(cp.summaryFileLine) > r.stdout.indexOf(cp.summaryEnd), 'after the block, never inside it');
   // Run again, the assembled target is skipped and still named.
   const again = all();
   assert.strictEqual(again.status, 0, again.stderr);
@@ -1462,4 +1485,23 @@ test('a field the fixers extended is read back as every address it holds, and so
   const addresses = (text) => partReport(text).files.flatMap((f) => f.findings.flatMap((x) => (x.tags || []).filter((t) => t.address).map((t) => t.address.id + '#' + t.address.n)));
   assert.deepStrictEqual(addresses(bindViolations(part('i18n#9')).text), ['i18n#9', 'general#2']);
   assert.deepStrictEqual(addresses(part('i18n#9, general#2')), ['i18n#9', 'general#2']);
+});
+
+test('a run of several targets gets one page linking every report', (t) => {
+  const dir = fs.realpathSync(tempDir(t, 'cp-index-'));
+  const reportOf = (branch) => {
+    const html = path.join(dir, 'runs', '2026-12-18-10-00-00', branch, 'raport.html');
+    fs.mkdirSync(path.dirname(html), { recursive: true });
+    fs.writeFileSync(html, '<html></html>');
+    return { target: { branch, reportPath: html.replace(/\.html$/, '.md'), htmlReportPath: html }, stdout: 'severity: critical=0 high=1 medium=0 low=0\n', stderr: '' };
+  };
+  const results = [reportOf('part-1'), reportOf('part-2')];
+  const index = cp.writeRunIndex(results);
+  assert.strictEqual(index, path.join(dir, 'runs', '2026-12-18-10-00-00', 'index.html'));
+  const html = fs.readFileSync(index, 'utf8');
+  assert.ok(html.includes('<a href="part-1/raport.html">part-1</a>') && html.includes('<a href="part-2/raport.html">part-2</a>'));
+  assert.ok(html.includes('critical=0 high=1'));
+  assert.ok(cp.runSummary({ targets: [] }, results, 0, { index }).split('\n')[1].startsWith('Wszystkie raporty przebiegu: '));
+  assert.strictEqual(cp.writeRunIndex([results[0]]), null, 'one report needs no index');
+  assert.strictEqual(cp.writeRunIndex([results[0], { target: { branch: 'md', reportPath: path.join(dir, 'x', 'y', 'raport.md'), htmlReportPath: null }, stdout: '' }]), null, 'a Markdown-only report has no page to link');
 });

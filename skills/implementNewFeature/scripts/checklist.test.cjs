@@ -141,3 +141,35 @@ test('parseArgs refuses what a command cannot act on', () => {
   assert.throws(() => parseArgs(['status']), /--file/);
   assert.throws(() => parseArgs(['recount', '--file=c.md']), /usage/);
 });
+
+test('a line the environment blocks is no failure: it leaves the denominator once the user accepted going on without it', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'checklist.md');
+  fs.writeFileSync(file, CHECKLIST.join('\n'));
+  const cmd = (...argv) => run(parseArgs([...argv, `--file=${file}`]));
+
+  let s = cmd('block', '--id=R2,R12', '--why=backend http://localhost:3000 does not answer');
+  assert.deepStrictEqual(s.blocked, { accepted: [], unaccepted: ['R2', 'R12'] });
+  assert.deepStrictEqual([s.counted, s.ticked, s.compliance, s.open], [6, 2, 33, ['R1', 'R4']], 'an agent\'s word alone moves nothing');
+  assert.match(fs.readFileSync(file, 'utf8'), /- \[!\] R2 \| Rescan starts a scan \| verify: e2e \| blocked: backend http:\/\/localhost:3000 does not answer\n/);
+  assert.strictEqual(parseLine('- [!] R2 | x | verify: e2e | blocked: no VPN | accepted').accepted, true);
+
+  s = cmd('accept', '--ids=R2');
+  assert.deepStrictEqual([s.counted, s.compliance, s.blocked], [5, 40, { accepted: ['R2'], unaccepted: ['R12'] }]);
+  assert.deepStrictEqual(s.byVerify.e2e, { total: 3, ticked: 1 });
+  // The environment came back: a requirement again, as it was.
+  s = cmd('reopen', '--ids=R12');
+  assert.deepStrictEqual([s.open.includes('R12'), s.blocked.unaccepted], [true, []]);
+  assert.match(fs.readFileSync(file, 'utf8'), /- \[ \] R12 \| The pill shows Unreachable \| verify: e2e\n/);
+  // A run that proves a blocked line ticks it; one that fails it leaves the block and its reason.
+  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ suites: [{ title: 'a.spec.cjs', file: 'a.spec.cjs', specs: [spec('R2 Rescan starts a scan', 'failed', 'a.spec.cjs')], suites: [] }] }));
+  s = cmd('tick', `--report=${path.join(dir, 'report.json')}`);
+  assert.deepStrictEqual([s.failed, s.blocked.accepted], [[], ['R2']]);
+  fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ suites: [{ title: 'a.spec.cjs', file: 'a.spec.cjs', specs: [spec('R2 Rescan starts a scan', 'passed', 'a.spec.cjs')], suites: [] }] }));
+  s = cmd('tick', `--report=${path.join(dir, 'report.json')}`);
+  assert.deepStrictEqual([s.blocked.accepted, s.counted], [[], 6]);
+  assert.match(fs.readFileSync(file, 'utf8'), /- \[x\] R2 \| Rescan starts a scan \| verify: e2e \| evidence: a\.spec\.cjs › R2 Rescan starts a scan\n/);
+  assert.throws(() => parseArgs(['block', `--file=${file}`, '--id=R2']), /block needs --id=R<n> and --why=/);
+  assert.throws(() => parseArgs(['accept', `--file=${file}`]), /accept needs --ids=R<n>,… or --all/);
+  assert.deepStrictEqual(cmd('accept', '--all').blocked, { accepted: [], unaccepted: [] });
+});

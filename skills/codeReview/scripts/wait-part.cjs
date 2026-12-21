@@ -10,9 +10,15 @@
 // and under the 180 s after which the harness moves a foreground command to the background: a
 // 230 s slice left about twenty waiters running behind one run's agents (2026-11-16).
 //
-// Usage: node wait-part.cjs --path=<part file> [--path=<part file> ...] [--seconds=170] [--nonempty]
-//        [--all] [--contains=<text>]
+// The default slice is 150 s: at 170 s a waiter that started a few seconds into a busy machine's
+// call crossed the 180 s limit and was moved to the background anyway (2026-12, three runs).
+//
+// Usage: node wait-part.cjs --path=<part file> [--path=<part file> ...] [--agent=<agentId> ...]
+//        [--seconds=150] [--nonempty] [--all] [--contains=<text>]
 // Prints one line per path, a FIXED IDENTIFIER: `PART_READY <path>` or `PART_PENDING <path>`.
+// `--agent=<agentId>` waits for a sub-agent's END instead of a file it writes: the path is the
+// record the SubagentStop hook leaves (scripts/agent-done.cjs) - JSON whose `message` is the
+// agent's final message. Read it once it is `PART_READY`.
 // With several paths - the last parts of the windows walked side by side - it returns as soon
 // as one of them is ready, so the next window can take that walker's place.
 // `--all` returns only when every path is ready (the result files of every group, the gate and
@@ -28,15 +34,17 @@ const fs = require('node:fs');
 
 const pollMs = 2000;
 const maxSeconds = 175;
+const defaultSeconds = 150;
 
 function parseArgs(argv) {
-  const args = { paths: [], seconds: 170, nonempty: false, all: false, contains: '' };
+  const args = { paths: [], seconds: defaultSeconds, nonempty: false, all: false, contains: '' };
   for (const arg of argv) {
     if (arg === '--nonempty') { args.nonempty = true; continue; }
     if (arg === '--all') { args.all = true; continue; }
-    const m = arg.match(/^--(path|seconds|contains)=(.*)$/s);
-    if (!m) throw new Error(`Unknown argument ${arg} (expected --path=<part file> [--path=...] [--seconds=<n>] [--nonempty] [--all] [--contains=<text>])`);
+    const m = arg.match(/^--(path|agent|seconds|contains)=(.*)$/s);
+    if (!m) throw new Error(`Unknown argument ${arg} (expected --path=<part file> [--path=...] [--agent=<agentId>] [--seconds=<n>] [--nonempty] [--all] [--contains=<text>])`);
     if (m[1] === 'path') args.paths.push(m[2]);
+    else if (m[1] === 'agent') args.paths.push(m[2] ? require('../../../scripts/agent-done.cjs').donePathOf(m[2]) : '');
     else if (m[1] === 'contains') args.contains = m[2];
     else if (m[1] === 'seconds') args.seconds = Math.min(Math.max(Number(m[2]) || 0, 0), maxSeconds);
   }
@@ -99,4 +107,4 @@ if (require.main === module) {
   waitPart(args).then((line) => process.stdout.write(`${line}\n`));
 }
 
-module.exports = { parseArgs, waitPart, maxSeconds };
+module.exports = { parseArgs, waitPart, maxSeconds, defaultSeconds };

@@ -75,6 +75,11 @@ everything that changed since validation proved the feature.
   `node "{{SKILL_DIR}}/scripts/regression.cjs" --root="{{ROOT}}" --task-dir="{{SESSION}}" --project="{{PROJECT}}" --base={{BASE}} --only=e2e --spec=<the spec file> [--grep="<test title>"]`
   → `E2E_PASSED` / `E2E_FAILED <errorsPath>`, `MOCKS_REVERTED`. A test that failed for timing gets
   three runs in a row before you call it stable (`--grep`, three calls).
+  A test that fails in the full suite and passes alone, three times in a row, is not broken: the
+  machine was loaded (other tasks build and test beside this one). Change NOTHING for it - no
+  longer timeout, no `retries`, no `waitForTimeout`, no `test.slow()`: each of those hides the
+  next real regression of that test. Say so in your report (`flaky under load: <test>`) and fix
+  only what fails alone. The regression that follows runs such a spec alone by itself (`E2E_FLAKY`).
 - Pre-commit: `git -C "{{ROOT}}" add -A`, then `checks.cjs … --only=precommit`.
 - A part: the step that was red, on that part alone, after your fix is staged and folded
   (`split-fixups.cjs` as above, with or without `--take`) — background, it can take minutes:

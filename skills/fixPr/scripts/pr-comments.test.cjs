@@ -498,6 +498,38 @@ test('--local takes the named codeReview findings of each branch instead of the 
   assert.throws(() => pc.parseArgs(['--local=not-an-id']), /no codeReview finding id/);
 });
 
+// "Fix everything the review found" had the orchestrator read the report for its ids and type
+// thirty of them into one flag (part-5 of 2026-11-16).
+test('--local=all takes every finding of the branch\'s newest report, by severity when asked; --local=report:<path> takes that file\'s', (t) => {
+  const dir = makeRepo(t);
+  const finding = (severity, line, rule) => [`${severity === 'High' ? '🔴' : '🟡'} **${severity}**`, `- **Linia:** ${line}`, `- **Problem:** Problem ${line}.`, `- **Reguła:** ${rule}`, '- **Expected Result:** Popraw.', ''];
+  const report = (...findings) => ['# Code Review: feat/a → main | 2026-11-02 15:02', '', '## src/a.ts', '', ...findings.flat()].join('\n');
+  const write = (stamp, text) => {
+    const runDir = path.join(dir, '.claude', 'doh', 'codeReview', 'runs', stamp, 'feat-a');
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, 'raport.md'), text);
+    return path.join(runDir, 'raport.md');
+  };
+  const older = write('2026-11-01-10-00-00', report(finding('Medium', 3, 'code-quality#9')));
+  write('2026-11-02-15-02-14', report(finding('High', 12, 'code-quality#1'), finding('Medium', 20, 'code-quality#2')));
+  const collect = (local, branches = 'feat/a') => pc.collect({
+    project: dir, branches, local, api: fakeApi({ threads: [] }),
+    findOpenPr: fakeFindPr({ 'feat/a': { number: 7, title: 'feat(X): y', url: 'u', base: 'main' }, 'feat/b': { number: 8, title: 'feat(X): z', url: 'u', base: 'main' } }),
+  });
+  const lines = (result) => JSON.parse(fs.readFileSync(result.targets[0].commentsPath, 'utf8')).findings.map((f) => f.lines);
+  const all = collect(pc.parseArgs(['--local=all']).local);
+  assert.deepStrictEqual(lines(all), ['12', '20'], 'the newest report alone: an older run\'s findings are fixed or repeated');
+  assert.ok(!all.warnings.some((w) => /found in no codeReview report/.test(w)), all.warnings.join(' | '));
+  assert.deepStrictEqual(lines(collect(pc.parseArgs(['--local=all:high']).local)), ['12']);
+  assert.deepStrictEqual(lines(collect(pc.parseArgs([`--local=report:${older}`]).local)), ['3']);
+  assert.deepStrictEqual(pc.parseArgs(['--local=report:C:\\Dir With Space\\Raport.html']).local, ['report:C:\\Dir With Space\\Raport.html'], 'a path is kept as written');
+  const two = collect(pc.parseArgs([`--local=report:${older}`]).local, 'feat/a;feat/b');
+  assert.ok(two.errors.some((e) => /--local=report:<path> names one report, so it takes one branch/.test(e)), two.errors.join(' | '));
+  assert.throws(() => pc.parseArgs(['--local=all:urgent']), /--local=all:<severity> takes critical, high, medium or low/);
+  assert.throws(() => pc.parseArgs(['--local=all,da3d32cd']), /stands alone/);
+  assert.throws(() => pc.parseArgs(['--local=report:']), /needs the report's path/);
+});
+
 // 2026-11-16: 5 of part-5's 30 picked findings sat on code a commit after the review had already
 // changed; the agent found that out one finding at a time.
 test('--local marks a finding whose lines changed since its review as stale', (t) => {

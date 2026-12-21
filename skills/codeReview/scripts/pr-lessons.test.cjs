@@ -73,3 +73,43 @@ test('history keeps the reviewers\' threads of the last closed pull requests', (
   assert.deepStrictEqual([res.prs, res.threads], [2, 1]);
   assert.strictEqual(JSON.parse(fs.readFileSync(out, 'utf8')).threads[0].comments[0].body, 'Use mergeMap here.');
 });
+
+// The question "add all / these / none" held a finished fixPr run's summary back (25 questions,
+// 539 minutes of waiting in a month's runs).
+test('offer writes the candidates and the command that adds them to a file, and adds nothing', (t) => {
+  const { project, from } = setup(t, [switchLesson, specLesson]);
+  pl.add(project, [from], [2], false);
+  const out = path.join(project, 'run-lessons.md');
+  const res = pl.offer(project, [from], out, { script: '/k/pr-lessons.cjs' });
+  assert.deepStrictEqual([res.offered, res.known, res.out], [1, 1, out]);
+  assert.strictEqual(res.add, `node "/k/pr-lessons.cjs" --action=add --project="${project.replace(/\\/g, '/')}" --from="${from.replace(/\\/g, '/')}"`);
+  const text = fs.readFileSync(out, 'utf8');
+  assert.match(text, /1\. \[ts\] An effect that sends a command/);
+  assert.match(text, /2\. \[spec\] .* — znana: /);
+  assert.ok(text.includes(`${res.add} --pick=1,3`));
+  assert.ok(!fs.existsSync(path.join(project, '.claude', 'doh', 'local', 'pr-lessons-ts.md')), 'the new one is only offered');
+  // Nothing new: no file, nothing to name.
+  pl.add(project, [from], null, false);
+  const none = pl.offer(project, [from], path.join(project, 'none.md'));
+  assert.deepStrictEqual([none.offered, none.out], [0, null]);
+  assert.ok(!fs.existsSync(path.join(project, 'none.md')));
+  assert.throws(() => pl.parseArgs(['--action=offer', '--from=a.json']), /offer needs --out/);
+});
+
+test('learn: the history and the lessons agent\'s brief in one call', (t) => {
+  const project = fs.realpathSync(tempDir(t, 'prl-learn-'));
+  const history = (p, prs, out) => {
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, '{}');
+    return { out, prs, threads: 3, warnings: [], errors: [] };
+  };
+  const got = pl.learn(project, 20, { history });
+  assert.deepStrictEqual([got.threads, got.errors], [3, []]);
+  const brief = fs.readFileSync(got.agentPrompt, 'utf8');
+  assert.ok(brief.includes('pr-history.json') && brief.includes('pr-lessons.json'), 'the brief names both files');
+  assert.ok(!/\{\{[A-Z_]+\}\}/.test(brief));
+  assert.match(got.offer, /--action=offer .*--from=".*pr-lessons\.json" --out=".*pr-lessons-offer\.md"$/);
+  const none = pl.learn(project, 20, { history: () => ({ threads: 0, warnings: [], errors: [] }) });
+  assert.deepStrictEqual([none.agentPrompt, none.lessons], [null, null], 'nothing to learn from: no agent');
+  assert.strictEqual(pl.parseArgs(['--action=learn', '--prs=5']).prs, 5);
+});

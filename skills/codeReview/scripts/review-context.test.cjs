@@ -826,6 +826,7 @@ test('a target too long for one conversation gets windows: a brief each, and a s
   assert.deepStrictEqual(t0.windows[1].first, [t0.files[4].bundlePath, t0.files[4].contentPath]);
   assert.deepStrictEqual(workflowArgs(ctx), {
     lanes: 2,
+    warmMs: rc.warmUpMs,
     // The command that assembles the run comes back with the workflow's result.
     next: ctx.commands.assembleAll,
     targets: [{
@@ -1185,6 +1186,8 @@ test('--since-last reviews only the files whose content moved', (t) => {
   const first = rc.buildContext({ mode: 'auto', project: dir, skillDir, now: new Date(2026, 6, 8, 10, 0) });
   assert.deepStrictEqual(first.targets[0].files.map((f) => f.path), ['src/a.ts', 'src/b.ts']);
   assert.ok(fs.existsSync(path.join(skillDir, 'reports', 'cache', 'feature-incremental', '.last-review-branch.json')));
+  // That review finished: its assembly removes the work folder.
+  fs.rmSync(first.targets[0].workDir, { recursive: true, force: true });
 
   commitFile(dir, 'src/b.ts', 'const b = 2;\n', 'fix b');
   const second = rc.buildContext({ mode: 'auto', project: dir, skillDir, sinceLast: true, now: new Date(2026, 6, 8, 10, 5) });
@@ -1712,6 +1715,7 @@ test('skipping files warns once the report that reviewed them is gone', (t) => {
   const first = rc.buildContext({ mode: 'auto', project: dir, skillDir, now });
   const reportPath = first.targets[0].reportPath;
   fs.writeFileSync(reportPath, '# Code Review: x | 2026-07-08 10:00', 'utf8');
+  fs.rmSync(first.targets[0].workDir, { recursive: true, force: true });
 
   const withReport = rc.buildContext({ mode: 'auto', project: dir, skillDir, now, sinceLast: true });
   assert.ok(withReport.targets[0].unchangedSinceLastReview, 'the file is skipped as unchanged');
@@ -1719,6 +1723,7 @@ test('skipping files warns once the report that reviewed them is gone', (t) => {
     'while the report is there, nothing to warn about');
 
   fs.rmSync(reportPath, { force: true });
+  fs.rmSync(withReport.targets[0].workDir, { recursive: true, force: true });
   const without = rc.buildContext({ mode: 'auto', project: dir, skillDir, now, sinceLast: true });
   assert.strictEqual(without.warnings.filter((w) => /previous report is gone/.test(w)).length, 1,
     JSON.stringify(without.warnings));
@@ -1825,9 +1830,16 @@ test('the context build reports how long each phase took when asked to', (t) => 
   const dir = makeRepo(t);
   commitFile(dir, 'src/a.ts', 'export const a = 1;\n', 'a');
   const phases = [];
-  rc.buildContext({ mode: 'folder', path: 'src', project: dir, skillDir: makeSkillDir(t, [TS_KIND]), now: new Date(2026, 6, 8, 10, 0), timing: (phase, ms) => phases.push([phase, typeof ms]) });
+  const context = rc.buildContext({ mode: 'folder', path: 'src', project: dir, skillDir: makeSkillDir(t, [TS_KIND]), now: new Date(2026, 6, 8, 10, 0), timing: (phase, ms) => phases.push([phase, typeof ms]) });
   assert.deepStrictEqual(phases.map(([phase]) => phase), ['rulebook', 'targets', 'scan', 'bundles', 'stack', 'write']);
   assert.ok(phases.every(([, type]) => type === 'number'));
+  // And every build keeps them in its context, asked or not: where a slow build spent its time is
+  // then read off the run, not measured again.
+  const quiet = rc.buildContext({ mode: 'folder', path: 'src', project: dir, skillDir: makeSkillDir(t, [TS_KIND]), now: new Date(2026, 6, 8, 10, 1) });
+  for (const built of [context, quiet]) {
+    assert.deepStrictEqual(Object.keys(built.timings), ['rulebook', 'targets', 'scan', 'bundles', 'stack', 'write']);
+    assert.ok(Object.values(built.timings).every((ms) => Number.isInteger(ms) && ms >= 0));
+  }
 });
 
 test('the search of a repository of several projects covers the projects the review reaches', (t) => {
@@ -2009,6 +2021,7 @@ test('--light walks no item of severity low, and a run of the other setting is n
   assert.ok(!('resume' in light.targets[0]), 'parts walked against the whole checklists are not resumed');
   assert.ok(light.warnings.some((w) => /ran without --light, whose checklists differ from this run's/.test(w)));
 
+  fs.rmSync(light.targets[0].workDir, { recursive: true, force: true });
   const again = rc.buildContext({ mode: 'auto', project: dir, skillDir, sinceLast: true, now: new Date(2026, 6, 8, 12, 0) });
   assert.deepStrictEqual(again.targets[0].files, [], 'nothing moved since the light run');
   assert.ok(again.warnings.some((w) => /the previous review ran with --light, so the skipped file\(s\) were never checked/.test(w)));
@@ -2156,6 +2169,7 @@ test('a snapshot from the old per-branch folder moves into the cache', (t) => {
   fs.mkdirSync(path.dirname(legacy), { recursive: true });
   fs.renameSync(cached, legacy);
   fs.writeFileSync(first.targets[0].reportPath, '# done\n');
+  fs.rmSync(first.targets[0].workDir, { recursive: true, force: true });
 
   commitFile(dir, 'src/b.ts', 'const b = 2;\n', 'fix b');
   const second = rc.buildContext({ mode: 'auto', project: dir, skillDir, sinceLast: true, now: new Date(2026, 6, 8, 11, 0) });
@@ -2594,4 +2608,72 @@ test('static checks: off with --no-static and with an empty map, a runner throw 
   const thrown = rc.staticStage({ ...base, instructions: mapped, runner: () => { throw new Error('boom'); } });
   assert.deepStrictEqual(Object.keys(thrown), ['warning']);
   assert.match(thrown.warning, /Kontrole statyczne nie ruszyły \(boom\)/);
+});
+
+// ---------- 0.40: the argument line, the effort floor, --since-last after a dead review ----------
+
+test('the skill\'s own argument line is mapped by the script: flags from anywhere, the rest names the mode', () => {
+  const of = (raw) => rc.expandRawArgs(raw).argv;
+  assert.deepStrictEqual(of(''), ['--mode=auto']);
+  assert.deepStrictEqual(of('staged --only-md'), ['--output=md', '--mode=staged']);
+  assert.deepStrictEqual(of('--light folder "src/my app" --no-static'), ['--light', '--no-static', '--mode=folder', '--path=src/my app']);
+  assert.deepStrictEqual(of('feature/a; feature/b --walker-model=opus'), ['--walker-model=opus', '--mode=branches', '--branches=feature/a; feature/b']);
+  assert.deepStrictEqual(of("--decisions='C:/my run/d.md' part-1,part-2"), ['--decisions=C:/my run/d.md', '--mode=branches', '--branches=part-1,part-2']);
+  assert.throws(() => of('folder'), /folder takes one path/);
+  assert.throws(() => of('--mode=staged'), /context script's own flag/);
+  const parsed = rc.parseArgs(['--project=/p', '--args=staged --only-md --learn-from-prs=20']);
+  assert.deepStrictEqual([parsed.mode, parsed.output, parsed.project, parsed.learnFromPrs, parsed.learnOnly], ['staged', 'md', '/p', 20, undefined]);
+  assert.strictEqual(rc.parseArgs(['--args=--learn-from-prs=5']).learnOnly, true, 'alone: the lessons only');
+  assert.throws(() => rc.parseArgs(['--args=--bogus']), /Unknown argument/);
+});
+
+test('no walker runs at low effort, asked for or declared by a kind', (t) => {
+  const dir = makeRepo(t);
+  run(dir, ['checkout', '-q', '-b', 'feature/low']);
+  commitFile(dir, 'src/a.ts', 'const a = 1;\n', 'feat a');
+  const skillDir = makeSkillDir(t, [TS_KIND]);
+  const ctx = rc.buildContext({ mode: 'auto', project: dir, skillDir, walkerEffort: 'low', now: new Date(2026, 6, 8, 10, 0) });
+  assert.deepStrictEqual([ctx.walker.effort, ctx.cross.effort], ['medium', 'medium']);
+  assert.ok(ctx.warnings.some((w) => /--walker-effort=low is raised to medium/.test(w)));
+  assert.ok((ctx.targets[0].windows || []).every((w) => w.effort !== 'low'));
+});
+
+test('--since-last after a review that never finished skips only what an earlier, finished review covers', (t) => {
+  const dir = makeRepo(t);
+  run(dir, ['checkout', '-q', '-b', 'feature/dead']);
+  commitFile(dir, 'src/a.ts', 'const a = 1;\n', 'feat a');
+  commitFile(dir, 'src/b.ts', 'const b = 1;\n', 'feat b');
+  commitFile(dir, 'src/c.ts', 'const c = 1;\n', 'feat c');
+  const skillDir = makeSkillDir(t, [TS_KIND]);
+  const paths = (ctx) => ctx.targets[0].files.map((f) => f.path);
+  // A finished review: its assembly removes the work folder.
+  const first = rc.buildContext({ mode: 'auto', project: dir, skillDir, now: new Date(2026, 6, 8, 10, 0) });
+  fs.rmSync(first.targets[0].workDir, { recursive: true, force: true });
+  // The second one reviews b alone and dies: its work folder stays.
+  commitFile(dir, 'src/b.ts', 'const b = 2;\n', 'fix b');
+  const second = rc.buildContext({ mode: 'auto', project: dir, skillDir, sinceLast: true, now: new Date(2026, 6, 8, 11, 0) });
+  assert.deepStrictEqual(paths(second), ['src/b.ts']);
+  assert.ok(fs.existsSync(second.targets[0].workDir));
+  // c moves; b was never looked at. a is still what the first, finished review read.
+  commitFile(dir, 'src/c.ts', 'const c = 2;\n', 'fix c');
+  const third = rc.buildContext({ mode: 'auto', project: dir, skillDir, sinceLast: true, now: new Date(2026, 6, 8, 12, 0) });
+  assert.deepStrictEqual(paths(third), ['src/b.ts', 'src/c.ts'], 'b is reviewed although it did not move since the dead run');
+  assert.deepStrictEqual(third.targets[0].unchangedSinceLastReview, ['src/a.ts']);
+  assert.strictEqual(third.targets[0].previousReportPath, first.targets[0].reportPath, 'the report that did review a');
+  assert.ok(third.warnings.some((w) => /never finished, so the files it was going to review are reviewed now/.test(w)));
+});
+
+test('--windows=all gives even a lone small target a window: a nested run only dispatches', (t) => {
+  const dir = makeRepo(t);
+  for (let n = 1; n <= 2; n++) commitFile(dir, `src/f${n}.ts`, `${Array.from({ length: 30 }, (_, i) => `export const f${n}x${i} = ${i};`).join('\n')}\n`, `f${n}`);
+  const skillDir = makeSkillDir(t, [FACT_KIND]);
+  const plain = rc.buildContext({ mode: 'folder', path: 'src', project: dir, skillDir, now: new Date(2026, 6, 15, 17, 30) });
+  assert.deepStrictEqual([plain.targets[0].windows, !!plain.targets[0].crossInline], [[], true]);
+  const ctx = rc.buildContext({ ...rc.parseArgs(['--mode=folder', '--path=src', `--project=${dir}`, '--windows=all']), skillDir, now: new Date(2026, 6, 15, 17, 31) });
+  assert.deepStrictEqual(ctx.errors, []);
+  assert.deepStrictEqual(ctx.targets[0].windows.map((w) => w.files), [[1, 2]]);
+  assert.ok(!ctx.targets[0].crossInline, 'the pass is a fresh agent\'s: nothing is walked by the conversation that dispatches');
+  assert.ok(fs.existsSync(ctx.targets[0].windows[0].brief));
+  assert.throws(() => rc.parseArgs(['--windows=some']), /--windows takes all/);
+  assert.strictEqual(rc.parseArgs(['--args=staged --windows=all']).windowAll, true);
 });

@@ -116,3 +116,18 @@ test('kill stops only a listener started from the task\'s own worktree', () => {
   assert.deepStrictEqual(stopped, [11]);
   assert.deepStrictEqual(kill({ root: '/w', port: 4317 }, { listeners: () => [] }), ['NOT_RUNNING 4317']);
 });
+
+test('a cleanup reads the OS table once for every port, and one query names every process', () => {
+  const tp = require('./task-processes.cjs');
+  let calls = 0;
+  const netstat = ['  TCP    0.0.0.0:4317    0.0.0.0:0    LISTENING    5150', '  TCP    [::1]:4400    [::]:0    LISTENING    6001', '  TCP    127.0.0.1:4317    0.0.0.0:0    LISTENING    5150', '  TCP    0.0.0.0:9999    0.0.0.0:0    LISTENING    7'].join('\r\n');
+  const table = tp.listenersByPort([4317, 4400, 4500], 'win32', () => { calls++; return netstat; });
+  assert.deepStrictEqual([...table], [[4317, [5150]], [4400, [6001]], [4500, []]]);
+  assert.strictEqual(calls, 1);
+  let asked = '';
+  const lines = tp.commandLines([5150, 6001, 6001], 'win32', (cmd, args) => { asked = args[args.length - 1]; return '5150\tnode C:\\w\\node_modules\\ng serve\r\n6001\tnode mockoon\r\n'; });
+  assert.match(asked, /ProcessId=5150 OR ProcessId=6001/);
+  assert.deepStrictEqual([...lines], [[5150, 'node C:\\w\\node_modules\\ng serve'], [6001, 'node mockoon']]);
+  assert.deepStrictEqual([...tp.commandLines([42], 'linux', () => '   42 node server.js --port 1\n')], [[42, 'node server.js --port 1']]);
+  assert.deepStrictEqual([...tp.commandLines([42], 'linux', () => { throw new Error('no ps'); })], [[42, '']]);
+});

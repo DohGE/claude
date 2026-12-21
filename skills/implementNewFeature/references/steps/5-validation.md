@@ -63,7 +63,8 @@ on every turn, the spec files written one after another for over an hour.
      can settle: the backend does not answer (`backend1`, …), the Chrome extension is unavailable
      (`chrome1`, …), the user must sign in because the form gave no credentials (`login1`), or — the
      verify agent, near the end — checklist lines the user has since overruled wait for a yes
-     (`checklist1`). POST `{"taskId":"T","question":{...}}`, wait for T's `kind=="answer"` — the
+     (`checklist1`), or lines the environment blocks wait for "go on without them" (`blocked1`:
+     they leave the gate's number and the summary names them as not verified). POST `{"taskId":"T","question":{...}}`, wait for T's `kind=="answer"` — the
      server has already taken the question down and logged the answer — then POST
      `{"taskId":"T","step":5,"currentOperation":"Retrying…"}` and hand the answer over as
      "Talking to a running agent" says for an agent that may have gone cold: `agent-context.cjs`
@@ -82,8 +83,9 @@ on every turn, the spec files written one after another for over an hour.
      (`post-result.cjs summary`), so keep none of its fields. When the final review is off
      (`FINAL(T)` false, or the task is on the legacy route), delete `<SESSION>/tasks/T/auth.json`
      now unless step 6 still runs after this one: no later step logs in.
-   - `{"type":"error","report"}` (<99% after 3 cycles, a unit failure that stayed red, or an
-     extension or backend that never became available) → failure protocol:
+   - `{"type":"error","report"}` (<99% after 3 cycles, or a unit failure that stayed red; a
+     backend or an extension the user went on without is a `result` with `blocked`, never this)
+     → failure protocol:
      `node "<SKILL_DIR>/scripts/post-result.cjs" fail --port=PORT --task=T --step=5`.
 4. A `message` for step 5 goes to the prepare or verify agent that is running. While only authors
    run there is nobody to forward it to: POST

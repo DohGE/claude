@@ -249,3 +249,20 @@ test('a split task hides Skip on a failed Implementation and says why', async ({
   await expect(page.locator('#skip')).toHaveCount(0);
   await expect(page.locator('#panel .hint')).toContainText('split task cannot skip Implementation');
 });
+
+test('task bez sesji w trakcie kroku: baner mówi, że nikt go nie prowadzi, i otwiera sesję', async ({ page }) => {
+  await fetch(`${base}/api/answer`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ taskId: 't1', kind: 'step1', taskDescription: 'Opis', branch: 'feature/x' }) });
+  await takeAnswer();
+  await postState({ step: 4, status: 'in_progress', activeStep: 4, progress: 30, currentOperation: 'Task 3 of 9' });
+  await page.goto(base);
+  await expect(page.locator('#stallBar')).toBeHidden();
+  await closeOrchestrator();
+  const bar = page.locator('#stallBar');
+  await expect(bar).toBeVisible();
+  await expect(bar).toContainText('No session is running this task');
+  await expect(bar).toContainText('the step shown as in progress is not moving');
+  await bar.getByRole('button', { name: 'Open session' }).click();
+  await expect(page.locator('#sessionDialog')).toBeVisible();
+  await expect(page.locator('#sessionCommand')).toContainText('--attach t1');
+});

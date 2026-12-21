@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createApp } = require('./server.cjs');
-const { listRuns, resumeRun } = require('./resume-run.cjs');
+const { listRuns, resumeRun, closeRun } = require('./resume-run.cjs');
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'inf-resume-'));
 const DAY = 24 * 60 * 60 * 1000;
@@ -15,11 +15,11 @@ function task(id, extra = {}) {
     steps: [{ id: 4, name: 'Implementation', status: 'in_progress', currentOperation: '' }], ...extra };
 }
 
-function writeRun(root, stamp, tasks, { server = null, ageDays = 0 } = {}) {
+function writeRun(root, stamp, tasks, { server = null, ageDays = 0, closedAt = undefined } = {}) {
   const dir = path.join(root, stamp);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'pipeline-state.json');
-  fs.writeFileSync(file, JSON.stringify({ tasks, nextTaskId: tasks.length + 1 }));
+  fs.writeFileSync(file, JSON.stringify({ tasks, nextTaskId: tasks.length + 1, closedAt }));
   const at = new Date(Date.now() - ageDays * DAY);
   fs.utimesSync(file, at, at);
   if (server) fs.writeFileSync(path.join(dir, 'server.json'), JSON.stringify(server));
@@ -30,25 +30,60 @@ test('listRuns: runy z niedokończonymi taskami, najnowszy pierwszy; skończone,
   const project = tmpDir();
   const skillDir = tmpDir();
   const doh = path.join(project, '.claude', 'doh');
-  writeRun(doh, '20261101-100000', [task('t1'), task('t2', { summary: { done: true } })]);
+  writeRun(doh, '20261101-100000', [task('t1'), task('t2', { summary: { done: true }, pr: { status: 'created' } })]);
   writeRun(doh, '20261103-090000', [task('t1', { activeStep: 6, steps: [{ id: 6, status: 'in_progress', currentOperation: 'Walking' }] })],
     { server: { pid: 4242, port: 9999 } });
-  writeRun(doh, '20261102-080000', [task('t1', { summary: { done: true } })]);
+  // Over: every task that was sent has its pull request.
+  writeRun(doh, '20261102-080000', [task('t1', { summary: { done: true }, pr: { status: 'exists' } })]);
   writeRun(doh, '20261102-070000', [task('t1', { step1Submitted: false, branch: '' })]);
+  // At its summary, with no pull request yet: the button still needs a server.
+  writeRun(doh, '20261102-060000', [task('t1', { summary: { done: true }, pr: { status: 'requested' } })]);
+  // Closed by the user: a task left at step 4 for good.
+  writeRun(doh, '20261102-050000', [task('t1')], { closedAt: '2026-11-02T06:00:00.000Z' });
   writeRun(doh, '20261001-070000', [task('t1')], { ageDays: 30 });
   writeRun(path.join(skillDir, '.implementNewFeature'), '20261102-120000', [task('t3')]);
   fs.mkdirSync(path.join(doh, 'instructions'), { recursive: true });
 
   const runs = listRuns({ project, skillDir, alive: pid => pid === 4242 });
-  assert.deepStrictEqual(runs.map(r => r.stamp), ['20261103-090000', '20261102-120000', '20261101-100000']);
+  assert.deepStrictEqual(runs.map(r => r.stamp), ['20261103-090000', '20261102-120000', '20261102-060000', '20261101-100000']);
   assert.deepStrictEqual(runs[0].server, { pid: 4242, port: 9999 });
   assert.equal(runs[0].dir, path.join(doh, '20261103-090000'));
   assert.equal(runs[0].project, path.resolve(project));
-  assert.deepStrictEqual(runs[0].tasks, [{ id: 't1', branch: 'feature/t1',
+  assert.deepStrictEqual(runs[0].tasks, [{ id: 't1', branch: 'feature/t1', atSummary: false,
     line: '- t1 on `feature/t1`: step 6 Code Review - in_progress, "Walking"' }]);
-  assert.equal(runs[2].server, null);
-  assert.deepStrictEqual(runs[2].tasks.map(t => t.id), ['t1'], 'a finished task is not resumed');
-  assert.equal(listRuns({ project, skillDir, alive: () => false, maxAgeDays: 60 }).length, 4);
+  assert.equal(runs[2].tasks[0].atSummary, true);
+  assert.match(runs[2].tasks[0].line, /final summary shown/);
+  assert.equal(runs[3].server, null);
+  assert.deepStrictEqual(runs[3].tasks.map(t => t.id), ['t1'], 'a task whose pull request is open is not resumed');
+  assert.equal(listRuns({ project, skillDir, alive: () => false, maxAgeDays: 60 }).length, 5);
+  // A stamp named outright is found though it was closed - the user asked for that one.
+  assert.ok(listRuns({ project, skillDir, alive: () => false, closed: true }).some(r => r.stamp === '20261102-050000'));
+});
+
+test('closeRun: a run with no server gets closedAt in its state and is offered no more', async () => {
+  const project = tmpDir();
+  const dir = writeRun(path.join(project, '.claude', 'doh'), '20261103-090000', [task('t1')]);
+  const [run] = listRuns({ project, skillDir: tmpDir(), alive: () => false });
+  const out = await closeRun(run, { now: () => '2026-12-18T10:00:00.000Z' });
+  assert.deepStrictEqual(out, { stamp: '20261103-090000', closed: true, serverStopped: false });
+  const state = JSON.parse(fs.readFileSync(path.join(dir, 'pipeline-state.json'), 'utf8'));
+  assert.equal(state.closedAt, '2026-12-18T10:00:00.000Z');
+  assert.equal(state.tasks[0].id, 't1', 'nothing else of the state is touched');
+  assert.deepStrictEqual(listRuns({ project, skillDir: tmpDir(), alive: () => false }), []);
+});
+
+test('closeRun: a run whose server is up is closed through it, and the server stops', async t => {
+  const project = tmpDir();
+  const dir = writeRun(path.join(project, '.claude', 'doh'), '20261103-090000', [task('t1')]);
+  let stopped = 0;
+  const app = await serve(dir, [], { orphaned: false, onShutdown: () => { stopped++; } });
+  t.after(() => app.server.close());
+  const run = { stamp: '20261103-090000', dir, project, server: { pid: process.pid, port: app.server.address().port }, tasks: [{ id: 't1' }] };
+  const out = await closeRun(run);
+  assert.deepStrictEqual(out, { stamp: '20261103-090000', closed: true, serverStopped: true });
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(stopped, 1);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'pipeline-state.json'), 'utf8')).closedAt);
 });
 
 test('listRuns: server.json z martwym pid to brak serwera; projekt bez runów to pusta lista', () => {
@@ -97,7 +132,23 @@ test('resumeRun: martwy serwer startuje od nowa (open + orphaned), ta sesja bier
     launched: [
       { taskId: 't2', launched: true, command: 'claude "attach t2"', cwd: 'D:/proj' },
       { taskId: 't3', launched: false, command: 'claude "attach t3"', cwd: 'D:/proj', error: 'no terminal' }],
-    running: [] });
+    // At its summary: the server opens its pull request by itself, so no terminal is opened for it.
+    running: [], atSummary: ['t4'] });
+});
+
+test('resumeRun: a run whose only task stands at its summary gets its server back, and this session', async t => {
+  const project = tmpDir();
+  const dir = writeRun(path.join(project, '.claude', 'doh'), '20261103-090000', [
+    task('t1', { summary: { done: true }, orchestrator: { session: 'old1' } }),
+    task('t2', { summary: { done: true }, pr: { status: 'created' } })]);
+  const [run] = listRuns({ project, skillDir: tmpDir(), alive: () => false });
+  const launches = [];
+  let app;
+  t.after(() => app && app.server.close());
+  const out = await resumeRun(run, { restart: async () => { app = await serve(dir, launches); return { ok: true, port: app.server.address().port }; } });
+  assert.equal(out.restarted, true);
+  assert.equal(out.self, 't1');
+  assert.deepStrictEqual([out.launched, out.running, out.atSummary, launches], [[], [], [], []]);
 });
 
 test('resumeRun: żywy serwer tego runu zostaje; task z żywym orkiestratorem nie dostaje drugiej sesji', async t => {

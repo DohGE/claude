@@ -15,12 +15,16 @@
 //   --action=add      writes the picked ones (`--pick=1,3`, or all new ones) as checklist items of
 //                     `.claude/doh/local/pr-lessons-<group>.md`, a local instruction codeReview
 //                     loads for every file of its group (rulebook.cjs loadLocalInstructions).
+//   --action=offer    the same list written to `--out` as a file for the user, with the command
+//                     that adds the new ones: { offered, known, out, add }. Nothing is added and
+//                     nobody is asked (fixPr's summary names the file).
 //   --action=history  the review threads of the last closed pull requests (`--prs=<n>`), reviewers
 //                     only, written to `--out` for the agent that distils them into lessons.
 //
 // A lesson: { rule, files: spec|ts|html|scss|i18n|any, example?, source? }.
 //
 // Usage: node pr-lessons.cjs --action=list|add --project=<dir> --from=<json>[,<json>] [--pick=<n,n>] [--dry-run]
+//        node pr-lessons.cjs --action=offer --project=<dir> --from=<json>[,<json>] --out=<file.md>
 //        node pr-lessons.cjs --action=history --project=<dir> --prs=<n> --out=<json>
 
 const fs = require('node:fs');
@@ -51,9 +55,10 @@ function parseArgs(argv) {
     else unknown.push(arg);
   }
   if (unknown.length) throw new Error(`Unknown argument(s): ${unknown.join(', ')} (expected --action, --project, --from, --pick, --prs, --out, --dry-run).`);
-  if (!['list', 'add', 'history'].includes(args.action)) throw new Error('--action is list, add or history.');
-  if (args.action !== 'history' && args.from.length === 0) throw new Error(`${args.action} needs --from=<json>.`);
+  if (!['list', 'add', 'offer', 'history', 'learn'].includes(args.action)) throw new Error('--action is list, add, offer, history or learn.');
+  if (!['history', 'learn'].includes(args.action) && args.from.length === 0) throw new Error(`${args.action} needs --from=<json>.`);
   if (args.action === 'history' && !args.out) throw new Error('history needs --out=<json>.');
+  if (args.action === 'offer' && !args.out) throw new Error('offer needs --out=<file.md>.');
   return args;
 }
 
@@ -144,6 +149,27 @@ function add(project, files, pick, dryRun) {
   return result;
 }
 
+// The candidates as a file the user decides from, with the commands that add them: nothing is
+// added, and nobody is asked before the run's summary. The question (add all / these numbers /
+// none) held a finished run's summary back for as long as the user was away.
+function offer(project, files, out, { script = __filename } = {}) {
+  const list = candidates(project, files);
+  const fresh = list.filter((c) => !c.known);
+  const result = { offered: fresh.length, known: list.length - fresh.length, out: null, add: null };
+  if (!fresh.length) return result;
+  const command = `node "${script.replace(/\\/g, '/')}" --action=add --project="${project.replace(/\\/g, '/')}" --from="${files.map((f) => f.replace(/\\/g, '/')).join(',')}"`;
+  const lines = [
+    '# Lekcje z komentarzy pull requestów - do decyzji', '',
+    'Nic nie zostało dodane. Reguły bez dopisku „znana” można dopisać do reguł przeglądu projektu (`.claude/doh/local/pr-lessons-<grupa>.md`):', '',
+    `- wszystkie nowe: \`${command}\``,
+    `- wybrane numery: \`${command} --pick=1,3\``, '',
+    ...list.map((c) => `${c.n}. [${c.group}] ${c.rule}${c.example ? ` Przykład: ${c.example}` : ''}${c.source ? ` (${c.source})` : ''}${c.known ? ` — znana: ${c.known}` : ''}`), '',
+  ];
+  fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  fs.writeFileSync(out, lines.join('\n'));
+  return { ...result, out, add: command };
+}
+
 // The review threads of the last closed pull requests: the reviewers' words where they said them.
 function history(project, prs, out, deps = {}) {
   const github = deps.github || require('./github.cjs');
@@ -171,6 +197,28 @@ function history(project, prs, out, deps = {}) {
   return { out, prs: Math.min(prs, res.json.length), threads: threads.length, warnings, errors: [] };
 }
 
+// `--learn-from-prs=<n>` up to its agent, in one call (SKILL.md Step 1): the history, then the
+// lessons agent's brief rendered on it. The conversation ran the two commands one after another
+// and typed three `--set=` paths between them. `agentPrompt` null: no thread to learn from.
+function learn(project, prs, deps = {}) {
+  const dir = path.join(project, '.claude', 'doh', 'codeReview');
+  const historyPath = path.join(dir, 'pr-history.json');
+  const lessons = path.join(dir, 'pr-lessons.json');
+  const got = (deps.history || history)(project, prs, historyPath, deps);
+  if ((got.errors || []).length || !got.threads) return { ...got, agentPrompt: null, lessons: null };
+  const rendered = (deps.render || require('../../../scripts/render-agent-prompt.cjs').renderFile)({
+    template: path.join(__dirname, '..', 'references', 'lessons-agent.md'),
+    out: path.join(dir, 'pr-lessons-agent-prompt.md'),
+    values: { HISTORY: historyPath.replace(/\\/g, '/'), OUT: lessons.replace(/\\/g, '/'), PROJECT: project.replace(/\\/g, '/') },
+  });
+  if (rendered.errors.length) return { ...got, agentPrompt: null, lessons: null, errors: rendered.errors };
+  return {
+    ...got, agentPrompt: rendered.out.replace(/\\/g, '/'), lessons: lessons.replace(/\\/g, '/'),
+    // What follows the agent's `LESSONS <count> <path>` line: the candidates as a file to decide from.
+    offer: `node "${__filename.replace(/\\/g, '/')}" --action=offer --project="${project.replace(/\\/g, '/')}" --from="${lessons.replace(/\\/g, '/')}" --out="${path.join(dir, 'pr-lessons-offer.md').replace(/\\/g, '/')}"`,
+  };
+}
+
 function main() {
   let result;
   try {
@@ -178,6 +226,8 @@ function main() {
     const project = path.resolve(args.project);
     if (args.action === 'list') result = { candidates: candidates(project, args.from) };
     else if (args.action === 'add') result = add(project, args.from, args.pick, args.dryRun);
+    else if (args.action === 'offer') result = offer(project, args.from, args.out);
+    else if (args.action === 'learn') result = learn(project, args.prs);
     else result = history(project, args.prs, args.out);
   } catch (err) {
     result = { errors: [String((err && err.message) || err)] };
@@ -186,6 +236,6 @@ function main() {
   process.exit(result.errors && result.errors.length ? 1 : 0);
 }
 
-module.exports = { parseArgs, candidates, add, history, groups, similar };
+module.exports = { parseArgs, candidates, add, offer, history, learn, groups, similar };
 
 if (require.main === module) main();
